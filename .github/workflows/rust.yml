@@ -30,4 +30,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p reveal-cli
+      - run: scripts/check-binary.sh
       - run: scripts/smoke.sh
