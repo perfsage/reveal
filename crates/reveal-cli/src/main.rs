@@ -1,3 +1,5 @@
+mod gate;
+
 use clap::{Parser, Subcommand};
 use reveal_engine::analysis::{analyze, SloConfig};
 use reveal_engine::bundle;
@@ -87,6 +89,12 @@ enum Command {
         /// Apdex threshold T in seconds.
         #[arg(long, default_value_t = 0.5)]
         apdex_t: f64,
+        /// Exit with status 2 when any objective is breached (for CI).
+        #[arg(long)]
+        fail_on_breach: bool,
+        /// Write SLO results as JUnit XML.
+        #[arg(long)]
+        junit: Option<PathBuf>,
     },
     /// Generate synthetic load-test output (for demos, tests and benchmarks).
     Gen {
@@ -129,7 +137,13 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .map_err(|e| format!("invalid size {s:?}: {e}; expected e.g. 500MB or 20GB"))
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+/// What a finished command asks the process to do.
+enum Outcome {
+    Done,
+    SloBreached,
+}
+
+fn run(cli: Cli) -> Result<Outcome, String> {
     match cli.command {
         Command::Serve { host, port } => {
             let mut settings = reveal_app::config::Settings::from_env().map_err(|e| e.to_string())?;
@@ -139,7 +153,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some(p) = port {
                 settings.port = p;
             }
-            reveal_app::app::serve_blocking(settings)
+            reveal_app::app::serve_blocking(settings).map(|()| Outcome::Done)
         }
         Command::Migrate { data_dir, database } => {
             let data_dir = data_dir
@@ -160,7 +174,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 summary.failed.len()
             );
             if summary.failed.is_empty() {
-                Ok(())
+                Ok(Outcome::Done)
             } else {
                 Err(format!("{} report(s) failed to migrate", summary.failed.len()))
             }
@@ -192,9 +206,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 let text = serde_json::to_string(&out).map_err(|e| format!("serialising charts: {e}"))?;
                 println!("{text}");
             }
-            Ok(())
+            Ok(Outcome::Done)
         }
-        Command::Analyze { input, out, format, threads, json, p90_ms, p99_ms, error_rate_pct, apdex_t } => {
+        Command::Analyze {
+            input,
+            out,
+            format,
+            threads,
+            json,
+            p90_ms,
+            p99_ms,
+            error_rate_pct,
+            apdex_t,
+            fail_on_breach,
+            junit,
+        } => {
             let forced = match format {
                 Some(f) => Some(FormatKind::parse(&f).ok_or_else(|| format!("unknown format {f:?}"))?),
                 None => None,
@@ -238,14 +264,29 @@ fn run(cli: Cli) -> Result<(), String> {
                 size as f64 / 1e6,
                 out.display()
             );
+            let config = SloConfig { p90_ms, p99_ms, error_rate_pct, apdex_t };
+            let analysis = analyze(r, &config);
             if json {
-                let config = SloConfig { p90_ms, p99_ms, error_rate_pct, apdex_t };
-                let analysis = analyze(r, &config);
                 let text = serde_json::to_string_pretty(&analysis)
                     .map_err(|e| format!("serialising analysis to JSON: {e}"))?;
                 println!("{text}");
             }
-            Ok(())
+            if let Some(path) = junit {
+                std::fs::write(&path, gate::junit(&analysis, &r.meta.source_name))
+                    .map_err(|e| format!("writing JUnit report {}: {e}", path.display()))?;
+            }
+            if fail_on_breach && !analysis.slo_pass {
+                let failing = analysis.slo.iter().filter(|s| !s.overall_compliant).count();
+                eprintln!(
+                    "SLO breached: {failing} of {} labels outside p90 <= {} ms, p99 <= {} ms, errors <= {}%",
+                    analysis.slo.len(),
+                    p90_ms,
+                    p99_ms,
+                    error_rate_pct
+                );
+                return Ok(Outcome::SloBreached);
+            }
+            Ok(Outcome::Done)
         }
         Command::Gen { format, rows, size, out, seed, labels, rps } => {
             let kind = FormatKind::parse(&format).ok_or_else(|| {
@@ -279,14 +320,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 s
             };
             eprintln!("generated {} rows, {:.1} MB", stats.rows, stats.bytes as f64 / 1e6);
-            Ok(())
+            Ok(Outcome::Done)
         }
     }
 }
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Outcome::Done) => ExitCode::SUCCESS,
+        Ok(Outcome::SloBreached) => ExitCode::from(2),
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
