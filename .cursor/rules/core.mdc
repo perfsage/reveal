@@ -38,3 +38,8 @@ alwaysApply: true
 ## Ops
 - Docker: `Dockerfile` targets `runtime` (builds from source) and `runtime-prebuilt` (CI, expects `dist/<arch>/reveal`); binaries are built on `rust:1-bookworm` so they run on the bookworm image. No Docker daemon on the dev machine: the image is untested locally.
 - Releases: tag `v*` runs `release.yml` (binaries) and `docker-publish.yml` (image).
+
+## Launch copy
+- Launch material lives in `docs/launch/` (runbook, release notes, LinkedIn); the blog post lives in the site repo (`perfsage.github.io`, Field Notes #10, `draft: true` until release).
+- Only quote measured numbers; the 20 GB benchmark is synthetic (`reveal gen`) and must be labelled as such. Credit the ASF for the JMeter trademark.
+- README screenshots come from the running 2.0 UI (`docs/assets/readme/`); retake them when the UI changes.

@@ -27,9 +27,9 @@
 
 <br />
 
-<img src="docs/assets/readme/kpi-summary.png" alt="PerfSage Reveal — KPI summary, SLO verdict, and expert recommendations after JTL upload" width="860" />
+<img src="docs/assets/readme/verdict.png" alt="PerfSage Reveal 2.0 — SLO verdict, KPI cards and time brush for a 400,000-sample JMeter run" width="860" />
 
-<sub>Real demo run on public APIs — KPIs, SLO fail, and critical recommendations in one screen.</sub>
+<sub>Synthetic 400,000-sample JMeter run generated with <code>reveal gen</code> — verdict, KPIs and findings on one screen.</sub>
 
 </div>
 
@@ -102,12 +102,12 @@ Stop guessing which tab to open first.
 Full decision tree → [Field Notes #2 — The Reveal Playbook](https://perfsage.com/blog/perfsage-reveal-analysis-playbook-which-chart-when/)
 
 <p align="center">
-  <img src="docs/assets/readme/scatter.png" alt="Response time scatter by transaction" width="420" />
+  <img src="docs/assets/readme/p99-zoom.png" alt="Percentile bands zoomed to the degradation window with a label filter applied" width="420" />
   &nbsp;
-  <img src="docs/assets/readme/slo-gauges.png" alt="SLO KPI gauges — Apdex, error rate, p99" width="420" />
+  <img src="docs/assets/readme/compare.png" alt="Run comparison: baseline against candidate with noise thresholds" width="420" />
 </p>
 <p align="center">
-  <img src="docs/assets/readme/error-sunburst.png" alt="Error sunburst breakdown by label and status" width="560" />
+  <img src="docs/assets/readme/small-multiples.png" alt="Per-endpoint latency small multiples showing the same saturation knee" width="560" />
 </p>
 
 ---
