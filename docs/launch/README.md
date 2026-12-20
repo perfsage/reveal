@@ -2,14 +2,16 @@
 
 Copy lives here; the blog post lives in the site repo (`perfsage.github.io/src/content/blog/introducing-perfsage-reveal-2-rust-20gb.md`, currently `draft: true`).
 
-## Not yet verified (do these before announcing)
+## Status (2026-12-20)
 
-| Item | Why | How |
-|------|-----|-----|
-| Docker image builds and runs | No Docker daemon was available while building 2.0 | Tag, let `docker-publish.yml` run, then `docker run -p 8000:8000 -e PERFSAGE_SECRET=... aashu3201/reveal:2.0.0`, upload a sample, open a report |
-| Release binaries | `release.yml` has not run | After the tag, download one archive, run `PERFSAGE_SECRET=... ./reveal serve` |
-| Docker Hub secrets | See `docs/GITHUB_SECRETS.md` | Confirm `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` exist on the repo |
-| PDF export in the image | Needs Chromium in the runtime stage | Click **Export PDF** in the running container |
+| Item | State |
+|------|-------|
+| PR #1 merged, `v2.0.0` tagged, release and Docker workflows green | Done |
+| Release binary on a clean macOS machine | Verified (first attempt linked OpenSSL; fixed in PR #2 and the tag was re-cut, `scripts/check-binary.sh` now guards it) |
+| Docker image `aashu3201/reveal:2.0.0` / `latest` (amd64, arm64) | Published; **not run** (no Docker daemon on the dev machine). Run it once and click **Export PDF** |
+| GitHub description, topics, release notes | Done |
+| Site: blog post, `/reveal/` page, archive, `llms.txt` | Live (perfsage.github.io PR #20) |
+| LinkedIn posts | Not posted; copy in [linkedin.md](linkedin.md) |
 
 ## Order of operations
 
