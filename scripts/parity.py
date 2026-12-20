@@ -16,12 +16,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+import duckdb
+
 from perfsage.core.analysis.anomalies import detect_error_spikes, detect_knee_point, detect_rt_spikes
-from perfsage.core.analysis.metrics import compute_label_summary
+from perfsage.core.analysis.metrics import compute_correlation_matrix, compute_label_summary
 from perfsage.core.analysis.percentiles import compute_overall_percentiles, compute_percentiles
 from perfsage.core.analysis.recommendations import run_all_recommendations
 from perfsage.core.analysis.segmentation import detect_warmup_window
-from perfsage.core.analysis.slo import SLOConfig, compute_slo_compliance
+from perfsage.core.analysis.slo import SLOConfig, compute_apdex, compute_slo_compliance
 from perfsage.core.parsing.csv_loader import load_csv_to_parquet
 
 EXACT = 1e-9
@@ -37,9 +39,9 @@ class Checker:
         self.failures: list[str] = []
         self.checked = 0
 
-    def num(self, name: str, py: float, rs: float, rel: float) -> None:
+    def num(self, name: str, py: float, rs: float, rel: float, abs_tol: float = 1e-9) -> None:
         self.checked += 1
-        if not close(float(py), float(rs), rel):
+        if not close(float(py), float(rs), rel, abs_tol):
             self.failures.append(f"{name}: python={py!r} rust={rs!r} (rel tol {rel})")
 
     def eq(self, name: str, py: object, rs: object) -> None:
@@ -129,6 +131,99 @@ def compare(py: dict[str, object], rs: dict[str, object]) -> Checker:
     return c
 
 
+def compare_charts(samples: Path, charts: dict[str, dict[str, object]]) -> Checker:
+    """Figure-data parity: chart payloads against the same figures computed in DuckDB."""
+    c = Checker()
+    con = duckdb.connect()
+    con.execute(f"CREATE VIEW s AS SELECT * FROM read_parquet('{samples}')")
+    for cid, chart in charts.items():
+        c.eq(f"{cid}.status", "ok", chart["status"])
+
+    def series(cid: str, name: str) -> list[list[float]]:
+        for sr in charts[cid]["option"]["series"]:  # type: ignore[index]
+            if sr.get("name") == name:
+                return sr["data"]
+        raise KeyError(f"{cid}: no series {name!r}")
+
+    # Throughput: identical 5 s buckets, exact.
+    py_rps = con.execute(
+        "SELECT (timestamp_ms // 1000 // 5) * 5 * 1000 AS t, COUNT(*) / 5.0 FROM s GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    rs_rps = series("fig-throughput", "RPS")
+    c.eq("throughput.buckets", [int(r[0]) for r in py_rps], [int(p[0]) for p in rs_rps])
+    for (t, v), p in zip(py_rps, rs_rps, strict=False):
+        c.num(f"throughput@{t}", v, p[1], 1e-6)
+    # Error-rate line.
+    py_err = con.execute(
+        "SELECT (timestamp_ms // 1000 // 5) * 5 * 1000, SUM(CASE WHEN NOT success THEN 1 ELSE 0 END) * 100.0 / COUNT(*)"
+        " FROM s GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    rs_err = series("fig-errors", "Error rate %")
+    for (t, v), p in zip(py_err, rs_err, strict=False):
+        c.eq(f"error-rate.t@{t}", int(t), int(p[0]))
+        c.num(f"error-rate@{t}", v, p[1], 1e-3, 0.006)  # payload rounds to 2 decimals
+    # Percentile bands from the sketch: within 2 %.
+    py_q = con.execute(
+        "SELECT (timestamp_ms // 1000 // 5) * 5 * 1000,"
+        " PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY elapsed),"
+        " PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY elapsed) FROM s GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    p50, p99 = series("fig-rt-time", "p50"), series("fig-rt-time", "p99")
+    for (t, a, b), x, y in zip(py_q, p50, p99, strict=False):
+        c.num(f"p50@{t}", a, x[1], 0.02)
+        c.num(f"p99@{t}", b, y[1], 0.02)
+    # Histogram: 50 equal-width bins over [min, max], exact.
+    lo, hi = con.execute("SELECT MIN(elapsed), MAX(elapsed) FROM s").fetchone()  # type: ignore[misc]
+    width = (hi - lo) / 50
+    py_bins = [0] * 50
+    for el, n in con.execute("SELECT elapsed, COUNT(*) FROM s GROUP BY 1").fetchall():
+        py_bins[min(int((el - lo) / width), 49)] += n
+    rs_bins = [p[1] for p in series("fig-histogram", "Requests")][:50]
+    c.eq("histogram.bins", py_bins, rs_bins)
+    # Correlation matrix.
+    names = ["elapsed", "bytes", "latency", "connect", "grp_threads", "all_threads"]
+    py_corr = {(r["col_a"], r["col_b"]): r["correlation"] for r in compute_correlation_matrix(samples).to_dicts()}
+    for x, y, v in charts["fig-correlation"]["option"]["series"][0]["data"]:  # type: ignore[index]
+        if v != "-":
+            c.checked += 1
+            if abs(py_corr[(names[y], names[x])] - v) > 0.006:
+                c.failures.append(f"corr[{names[y]},{names[x]}]: python={py_corr[(names[y], names[x])]!r} rust={v!r}")
+    # Apdex per label at T = 0.5 s (the 1.x chart hard-coded this value).
+    py_apdex = {r["label"]: r["apdex_score"] for r in compute_apdex(samples, 0.5).to_dicts()}
+    ap = charts["fig-apdex"]["option"]
+    for name, d in zip(ap["yAxis"]["data"], ap["series"][0]["data"], strict=True):  # type: ignore[index]
+        c.num(f"apdex.{name}", py_apdex[name], d["value"], 1e-3)
+    # Slowest transactions.
+    py_slow = [r[0] for r in con.execute("SELECT elapsed FROM s ORDER BY elapsed DESC LIMIT 20").fetchall()]
+    c.eq("slowest.elapsed", py_slow, [row[2] for row in charts["fig-slowest"]["table"]["rows"]])  # type: ignore[index]
+    # Error sunburst totals per response code.
+    py_codes = dict(
+        con.execute("SELECT response_code, COUNT(*) FROM s WHERE NOT success GROUP BY 1").fetchall()
+    )
+    rs_codes = {
+        n["name"]: sum(ch["value"] for ch in n["children"])
+        for n in charts["fig-sunburst"]["option"]["series"][0]["data"]  # type: ignore[index]
+    }
+    c.eq("sunburst.codes", py_codes, rs_codes)
+    # Variability: CV per label.
+    py_cv = {
+        r[0]: (r[2] / r[1] if r[1] > 0 else 0.0)
+        for r in con.execute("SELECT label, AVG(elapsed), STDDEV_SAMP(elapsed) FROM s GROUP BY 1").fetchall()
+    }
+    var = charts["fig-variability"]["option"]
+    for name, d in zip(var["yAxis"]["data"], var["series"][0]["data"], strict=True):  # type: ignore[index]
+        c.num(f"cv.{name}", py_cv[name], d["value"], 1e-3)
+    # Heatmap: total requests per latency class.
+    py_cls = [0] * 7
+    for el, n in con.execute("SELECT elapsed, COUNT(*) FROM s GROUP BY 1").fetchall():
+        py_cls[sum(el >= e for e in (100, 250, 500, 1000, 2000, 5000))] += n
+    rs_cls = [0] * 7
+    for _x, y, n in charts["fig-heatmap"]["option"]["series"][0]["data"]:  # type: ignore[index]
+        rs_cls[y] += n
+    c.eq("heatmap.classes", py_cls, rs_cls)
+    return c
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=300_000)
@@ -154,7 +249,14 @@ def main() -> int:
             text=True,
         )
         rust = json.loads(proc.stdout)
+        charts_proc = subprocess.run(
+            [args.reveal, "chart", str(tmpd / "r.rvl")], check=True, capture_output=True, text=True
+        )
+        charts = {ch["id"]: ch for ch in json.loads(charts_proc.stdout)}
         result = compare(python_side(samples), rust)
+        chart_result = compare_charts(samples, charts)
+        result.failures.extend(chart_result.failures)
+        result.checked += chart_result.checked
     for f in result.failures:
         print("MISMATCH", f)
     print(f"{result.checked} checks, {len(result.failures)} mismatches")

@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod bundle;
+pub mod charts;
 pub mod gen;
 pub mod ingest;
 pub mod model;

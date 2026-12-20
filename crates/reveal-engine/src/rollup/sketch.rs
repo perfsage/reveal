@@ -148,6 +148,20 @@ impl Sketch {
         Some(a + (h - lo as f64) * (b - a))
     }
 
+    /// `(representative value, count)` per non-empty bucket, ascending.
+    pub fn points(&self) -> Vec<(f64, u64)> {
+        let mut out = Vec::with_capacity(self.bins.len() + 1);
+        if self.zero > 0 {
+            out.push((0.0, u64::from(self.zero)));
+        }
+        for (i, &c) in self.bins.iter().enumerate() {
+            if c > 0 {
+                out.push((bin_value(self.off + i as i32), u64::from(c)));
+            }
+        }
+        out
+    }
+
     /// Approximate count of values `<= v` (exact up to the bucket containing `v`).
     pub fn count_le(&self, v: f64) -> u64 {
         if v < 0.0 {

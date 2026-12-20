@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use reveal_engine::analysis::{analyze, SloConfig};
 use reveal_engine::bundle;
+use reveal_engine::charts::{self, ChartQuery};
 use reveal_engine::gen::{write_to, GenSpec, Limit};
 use reveal_engine::ingest::{ingest_path, ingest_reader, IngestOptions, Progress};
 use reveal_engine::model::FormatKind;
@@ -17,6 +18,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print chart data from a report bundle as JSON (all charts unless `--id` is given).
+    Chart {
+        /// Report bundle written by `analyze`.
+        bundle: PathBuf,
+        /// Chart ids to build (repeatable).
+        #[arg(long = "id")]
+        ids: Vec<String>,
+        /// Restrict to a label (repeatable).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Range start, epoch milliseconds.
+        #[arg(long)]
+        from: Option<i64>,
+        /// Range end, epoch milliseconds.
+        #[arg(long)]
+        to: Option<i64>,
+        /// Point budget per time series.
+        #[arg(long, default_value_t = 1000)]
+        max_points: usize,
+        /// Print build time and payload size per chart instead of the JSON.
+        #[arg(long)]
+        stats: bool,
+    },
     /// Analyse a result file (or `-` for stdin) and write a report bundle.
     Analyze {
         /// Input file or `-`.
@@ -89,6 +113,35 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::Chart { bundle: path, ids, labels, from, to, max_points, stats } => {
+            let report = bundle::load(&path).map_err(|e| e.to_string())?;
+            let analysis = analyze(&report, &SloConfig::default());
+            let query = ChartQuery { from_ms: from, to_ms: to, labels, max_points };
+            let ids: Vec<String> =
+                if ids.is_empty() { charts::CHARTS.iter().map(|c| c.id.to_string()).collect() } else { ids };
+            let mut out: Vec<charts::Chart> = Vec::with_capacity(ids.len());
+            let (mut total_ms, mut total_bytes) = (0.0, 0usize);
+            for id in &ids {
+                let t = std::time::Instant::now();
+                let chart = charts::build(&report, &analysis, id, &query).map_err(|e| e.to_string())?;
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let bytes =
+                    serde_json::to_vec(&chart).map_err(|e| format!("serialising chart {id}: {e}"))?.len();
+                total_ms += ms;
+                total_bytes += bytes;
+                if stats {
+                    eprintln!("{id:<28} {ms:>8.2} ms {bytes:>9} B  {:?}", chart.status);
+                }
+                out.push(chart);
+            }
+            if stats {
+                eprintln!("{:<28} {total_ms:>8.2} ms {total_bytes:>9} B", "total");
+            } else {
+                let text = serde_json::to_string(&out).map_err(|e| format!("serialising charts: {e}"))?;
+                println!("{text}");
+            }
+            Ok(())
+        }
         Command::Analyze { input, out, format, threads, json, p90_ms, p99_ms, error_rate_pct, apdex_t } => {
             let forced = match format {
                 Some(f) => Some(FormatKind::parse(&f).ok_or_else(|| format!("unknown format {f:?}"))?),
