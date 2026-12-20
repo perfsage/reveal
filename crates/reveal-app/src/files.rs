@@ -46,7 +46,7 @@ impl FileStore {
                 std::fs::remove_dir_all(&dir)?;
             }
         }
-        for ext in ["html", "pdf"] {
+        for ext in ["html", "html.key", "pdf", "pdf.key"] {
             let f = self.export(report_id, ext);
             if f.exists() {
                 std::fs::remove_file(f)?;

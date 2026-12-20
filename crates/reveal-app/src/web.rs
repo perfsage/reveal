@@ -100,6 +100,21 @@ pub fn render(template: &str, mut ctx: Value) -> AppResult<String> {
         .map_err(|e| AppError::Internal(format!("rendering template {template}: {e:#}")))
 }
 
+/// An embedded static asset as text (used to inline scripts into exports).
+pub fn static_text(path: &str) -> AppResult<String> {
+    let file =
+        Static::get(path).ok_or_else(|| AppError::Internal(format!("embedded asset {path} is missing")))?;
+    String::from_utf8(file.data.into_owned())
+        .map_err(|e| AppError::Internal(format!("embedded asset {path} is not UTF-8: {e}")))
+}
+
+/// An embedded static asset as bytes.
+pub fn static_bytes(path: &str) -> AppResult<Vec<u8>> {
+    Static::get(path)
+        .map(|f| f.data.into_owned())
+        .ok_or_else(|| AppError::Internal(format!("embedded asset {path} is missing")))
+}
+
 fn page(template: &str, ctx: Value) -> AppResult<Html<String>> {
     render(template, ctx).map(Html)
 }

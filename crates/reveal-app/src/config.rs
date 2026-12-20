@@ -21,6 +21,8 @@ pub struct Settings {
     pub max_upload_bytes: u64,
     pub host: String,
     pub port: u16,
+    /// Chrome/Chromium executable for PDF export (`CHROME_BIN`); searched for when unset.
+    pub chrome_bin: Option<PathBuf>,
 }
 
 pub const DEFAULT_MAX_UPLOAD: u64 = 64 << 30;
@@ -66,6 +68,7 @@ impl Settings {
             max_upload_bytes: num("MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD)?,
             host: get("HOST").unwrap_or_else(|| "0.0.0.0".into()),
             port,
+            chrome_bin: get("CHROME_BIN").map(PathBuf::from),
         })
     }
 

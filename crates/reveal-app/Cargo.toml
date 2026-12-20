@@ -9,7 +9,7 @@ description = "HTTP server for PerfSage Reveal"
 reveal-engine = { path = "../reveal-engine" }
 axum = { version = "0.8", features = ["multipart", "macros"] }
 axum-extra = { version = "0.10", features = ["query"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "io-util", "process"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 tower-http = { version = "0.6", features = ["compression-gzip", "trace"] }
@@ -30,11 +30,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 zstd = "0.13"
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "lz4", "flate2-rust_backend"] }
+tempfile = "3"
 minijinja = { version = "3.1.0", features = ["serde", "json", "urlencode"] }
 rust-embed = { version = "8.14.0", features = ["debug-embed", "mime-guess"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-tempfile = "3"
 flate2 = "1"

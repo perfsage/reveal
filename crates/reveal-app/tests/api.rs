@@ -16,6 +16,10 @@ struct Harness {
 }
 
 async fn harness_with(max_upload: u64) -> Harness {
+    harness_chrome(max_upload, None).await
+}
+
+async fn harness_chrome(max_upload: u64, chrome_bin: Option<&str>) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings {
         debug: false,
@@ -25,6 +29,7 @@ async fn harness_with(max_upload: u64) -> Harness {
         max_upload_bytes: max_upload,
         host: "127.0.0.1".into(),
         port: 0,
+        chrome_bin: chrome_bin.map(Into::into),
     };
     let st = build_state(settings).await.unwrap();
     Harness { app: router(st), _dir: dir }
@@ -514,4 +519,65 @@ async fn htmx_upload_and_paste_return_a_progress_fragment() {
     let r = h.send(req).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("data-job-progress"), "{}", r.text());
+}
+
+#[tokio::test]
+async fn html_export_is_self_contained_cached_and_follows_edits() {
+    let h = harness().await;
+    let id = h.ready_report(5_000).await;
+    let first = h.get(&format!("/api/exports/{id}/html")).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    let html = first.text();
+    assert!(html.contains("class=\"export-footer\""));
+    assert!(html.contains("My run"));
+    assert!(html.contains("fig-rt-time"), "charts are embedded");
+    assert!(html.contains("echarts"), "the chart library is inlined");
+    assert!(!html.contains("src=\"/static") && !html.contains("https://cdn"), "no external assets");
+
+    let path = h._dir.path().join("data/exports").join(format!("{id}.html"));
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.get(&format!("/api/exports/{id}/html")).await;
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp, "served from cache");
+
+    let patched = h
+        .json_req(
+            Method::PATCH,
+            &format!("/api/reports/{id}"),
+            json!({"name": "Renamed run", "slo": {"p90_ms": 50}}),
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.text());
+    let again = h.get(&format!("/api/exports/{id}/html")).await.text();
+    assert!(again.contains("Renamed run"), "rename invalidates the cached export");
+    assert!(again.contains("FAIL"), "a p90 target of 50 ms is breached");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.get(&format!("/api/exports/{id}/html?force=1")).await;
+    assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > stamp, "force regenerates");
+}
+
+#[tokio::test]
+async fn exports_require_a_ready_report_and_a_browser_for_pdf() {
+    let h = harness_chrome(1 << 30, Some("/definitely/not/chrome")).await;
+    assert_eq!(h.get("/api/exports/nope/html").await.status, StatusCode::NOT_FOUND);
+    let id = h.ready_report(1_000).await;
+    let r = h.get(&format!("/api/exports/{id}/pdf")).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    let detail = r.json()["detail"].as_str().unwrap().to_string();
+    assert!(detail.contains("/definitely/not/chrome") && detail.contains("CHROME_BIN"), "{detail}");
+}
+
+#[tokio::test]
+async fn pdf_export_renders_with_a_real_browser_when_one_is_installed() {
+    let Some(chrome) = reveal_app::export::find_chrome(None) else {
+        eprintln!("no Chrome/Chromium on this machine; skipping the PDF render check");
+        return;
+    };
+    let h = harness_chrome(1 << 30, Some(chrome.to_str().unwrap())).await;
+    let id = h.ready_report(3_000).await;
+    let r = h.get(&format!("/api/exports/{id}/pdf")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.body.starts_with(b"%PDF-"), "not a PDF: {:?}", &r.body[..r.body.len().min(16)]);
+    assert!(r.body.len() > 20_000, "suspiciously small PDF: {} bytes", r.body.len());
 }
