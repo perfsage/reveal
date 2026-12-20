@@ -14,8 +14,6 @@ zstd = "0.13"
 flate2 = "1"
 thiserror = "2"
 itoa = "1"
-ryu = "1"
-rayon = "1"
 quick-xml = "0.37"
 crossbeam-channel = "0.5"
 

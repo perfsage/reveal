@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
+use reveal_engine::bundle;
 use reveal_engine::gen::{write_to, GenSpec, Limit};
+use reveal_engine::ingest::{ingest_path, ingest_reader, IngestOptions, Progress};
 use reveal_engine::model::FormatKind;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -14,6 +16,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Analyse a result file (or `-` for stdin) and write a report bundle.
+    Analyze {
+        /// Input file or `-`.
+        input: String,
+        /// Bundle output path.
+        #[arg(long, short, default_value = "report.rvl")]
+        out: PathBuf,
+        /// Force an input format instead of auto-detecting.
+        #[arg(long)]
+        format: Option<String>,
+        /// Worker threads (default: all cores).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
     /// Generate synthetic load-test output (for demos, tests and benchmarks).
     Gen {
         /// Output format.
@@ -57,6 +73,52 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::Analyze { input, out, format, threads } => {
+            let forced = match format {
+                Some(f) => Some(FormatKind::parse(&f).ok_or_else(|| format!("unknown format {f:?}"))?),
+                None => None,
+            };
+            let mut opts = IngestOptions { forced, ..Default::default() };
+            if let Some(t) = threads {
+                opts.threads = t.max(1);
+            }
+            let started = std::time::Instant::now();
+            let last = std::sync::atomic::AtomicU64::new(0);
+            let progress = |p: Progress| {
+                let now = p.elapsed_secs as u64;
+                if last.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+                    let mbs = p.bytes as f64 / 1e6 / p.elapsed_secs.max(1e-3);
+                    eprintln!(
+                        "  {:>8.1} MB read, {:>12} rows, {:>8.0} MB/s",
+                        p.bytes as f64 / 1e6,
+                        p.rows,
+                        mbs
+                    );
+                }
+            };
+            let output = if input == "-" {
+                opts.source_name = "stdin".into();
+                ingest_reader(Box::new(std::io::stdin()), opts, &progress)
+            } else {
+                ingest_path(&PathBuf::from(&input), opts, &progress)
+            }
+            .map_err(|e| e.to_string())?;
+            let ingest_secs = started.elapsed().as_secs_f64();
+            let r = &output.report;
+            let size = bundle::save(r, &out).map_err(|e| e.to_string())?;
+            eprintln!(
+                "{}: {} rows ({} rejected), {} labels in {:.2}s ({:.0} MB/s); bundle {:.2} MB -> {}",
+                r.meta.format.display(),
+                r.totals.rows,
+                r.meta.rejected,
+                r.labels.len(),
+                ingest_secs,
+                r.meta.size_bytes as f64 / 1e6 / ingest_secs.max(1e-3),
+                size as f64 / 1e6,
+                out.display()
+            );
+            Ok(())
+        }
         Command::Gen { format, rows, size, out, seed, labels, rps } => {
             let kind = FormatKind::parse(&format).ok_or_else(|| {
                 format!(
