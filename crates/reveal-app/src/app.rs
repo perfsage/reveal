@@ -4,7 +4,7 @@ use crate::config::Settings;
 use crate::db::Db;
 use crate::jobs::recover_interrupted;
 use crate::state::AppState;
-use crate::{api, upload};
+use crate::{api, upload, web};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -22,8 +22,10 @@ async fn healthz() -> Json<Value> {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(web::router())
         .nest("/api/uploads", upload::router())
         .nest("/api", api::router())
+        .fallback(web::fallback)
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)

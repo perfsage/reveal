@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}{{ report.name }} · PerfSage Reveal{% endblock %}
+{% block head %}
+{% if ready %}<script src="/static/vendor/echarts.min.js?v=5.5.1" defer></script>{% endif %}
+{% endblock %}
+{% block content %}
+<div id="report-root" data-report-id="{{ report.id }}" data-status="{{ report.status }}">
+  <div class="report-head">
+    <div class="report-head-main">
+      <a href="/reports" class="back-link">← Reports</a>
+      <h1 id="report-title">{{ report.name }}</h1>
+      <div class="meta-row">
+        <span class="chip chip-tool tool-{{ report.tool }}">{{ report.tool }}</span>
+        {% if report.format_display %}<span class="muted">{{ report.format_display }}</span>{% endif %}
+        <span class="muted">· {{ report.parsed_row_count | thousands }} samples</span>
+        <span class="muted">· {{ report.duration_seconds | duration_h }}</span>
+        <span class="muted">· {{ report.size_bytes | bytes_h }}</span>
+        <span class="muted">· {{ report.created_at | datetime_h }}</span>
+        <span class="badge badge-{{ report.status }}">{{ report.status }}</span>
+      </div>
+    </div>
+    <div class="report-head-actions">
+      {% if ready %}
+      <button type="button" class="btn btn-ghost btn-sm" id="copy-link">Copy link</button>
+      <a class="btn btn-outline btn-sm" href="/compare?a={{ report.id }}">Compare…</a>
+      <a class="btn btn-outline btn-sm" href="/api/exports/{{ report.id }}/html" download data-export>Export HTML</a>
+      <a class="btn btn-primary btn-sm" href="/api/exports/{{ report.id }}/pdf" download data-export>Export PDF</a>
+      {% endif %}
+      <button type="button" class="btn btn-ghost btn-sm" id="rename-report">Rename</button>
+      <button type="button" class="btn btn-ghost btn-sm danger" id="delete-report">Delete</button>
+    </div>
+  </div>
+
+{% if ready %}
+  <script type="application/json" id="report-data">{{ report | tojson }}</script>
+
+  <section id="verdict" class="verdict verdict-loading" aria-live="polite">
+    <div class="verdict-main"><div class="skeleton" style="height:64px"></div></div>
+  </section>
+  <section id="kpis" class="kpi-row" aria-label="Key metrics"></section>
+
+  <section id="filters" class="card filters" aria-label="Filters">
+    <div class="filters-top">
+      <div class="filters-title">
+        <strong>Time range</strong>
+        <span id="range-text" class="muted small">Whole run</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="range-reset" hidden>Reset</button>
+      </div>
+      <div class="filters-labels">
+        <button type="button" class="btn btn-outline btn-sm" id="label-btn" aria-haspopup="true" aria-expanded="false">All labels</button>
+        <div id="label-pop" class="popover" hidden>
+          <input type="search" id="label-search" placeholder="Filter labels…" aria-label="Filter labels">
+          <div class="popover-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="label-all">All</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="label-none">None</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="label-top5">Top 5</button>
+          </div>
+          <div id="label-list" class="label-list"></div>
+        </div>
+      </div>
+    </div>
+    <div id="brush" class="brush" role="img" aria-label="Drag the handles to select a time range"></div>
+  </section>
+
+  <nav id="section-nav" class="section-nav" aria-label="Report sections"></nav>
+
+  <section id="summary" class="report-section">
+    <div class="section-head"><h2>Summary</h2></div>
+    <div class="summary-grid">
+      <div class="card" id="recs-card"><h3>Findings</h3><div id="recs" class="recs"><div class="skeleton" style="height:90px"></div></div></div>
+      <div class="card" id="slo-card">
+        <h3>SLO targets</h3>
+        <form id="slo-form" class="slo-form">
+          <label>p90 (ms)<input type="number" name="p90_ms" min="1" step="any"></label>
+          <label>p99 (ms)<input type="number" name="p99_ms" min="1" step="any"></label>
+          <label>Errors (%)<input type="number" name="error_rate_pct" min="0" max="100" step="any"></label>
+          <label>Apdex T (s)<input type="number" name="apdex_t" min="0.001" step="any"></label>
+          <div class="slo-actions">
+            <button class="btn btn-primary btn-sm" type="submit">Apply to this report</button>
+            <button class="btn btn-ghost btn-sm" type="button" id="slo-reset">Use defaults</button>
+          </div>
+        </form>
+        <div id="slo-table" class="slo-table"></div>
+      </div>
+    </div>
+    <div class="card card-ai" id="ai-card">
+      <div class="ai-generate-row">
+        <div>
+          <h3>AI assessment</h3>
+          <p class="muted small">{% if ai_key_configured %}A written analysis of this run, generated from its aggregated statistics.{% else %}Add a provider key in <a href="/settings">Settings</a> to enable this.{% endif %}</p>
+        </div>
+        {% if ai_key_configured and not report.has_ai_insights %}
+        <button class="btn btn-accent" hx-post="/api/ai/{{ report.id }}/generate" hx-target="#ai-result" hx-swap="innerHTML" hx-indicator="#ai-spinner" hx-disabled-elt="this">Generate insights</button>
+        {% endif %}
+      </div>
+      <span id="ai-spinner" class="htmx-indicator muted">Generating… this can take up to a minute.</span>
+      <div id="ai-result"{% if report.has_ai_insights %} hx-post="/api/ai/{{ report.id }}/generate" hx-trigger="load" hx-swap="innerHTML"{% endif %}></div>
+    </div>
+    <div class="card" id="rejected-card" hidden>
+      <details id="rejected-details"><summary><strong id="rejected-title"></strong></summary><div id="rejected-body" class="rejected-body"></div></details>
+    </div>
+  </section>
+
+  <div id="sections"></div>
+
+  <div id="topmate-nudge" class="nudge-card" hidden>
+    <div>
+      <strong>Want help turning these results into action?</strong>
+      <p class="muted small">Book a 1:1 performance-testing session with Aashish.</p>
+    </div>
+    <div>
+      <a href="https://topmate.io/abajpai/" target="_blank" rel="noopener" class="btn btn-accent btn-sm">Book on Topmate →</a>
+      <button type="button" class="btn btn-ghost btn-sm" id="nudge-dismiss">Not now</button>
+    </div>
+  </div>
+
+{% elif report.status == "failed" %}
+  <div class="card alert-card">
+    <h2>Analysis failed</h2>
+    <p>{% if job and job.error_text %}{{ job.error_text }}{% else %}The file could not be analysed.{% endif %}</p>
+    <p class="muted small">Check that the file is a supported results format. For an unrecognised CSV you can map its columns by choosing “Any CSV” as the format.</p>
+    <a href="/" class="btn btn-primary">Try another file</a>
+  </div>
+{% else %}
+  {% if job %}{% with job_id = job.id, report_id = report.id %}{% include "partials/progress.html" %}{% endwith %}{% else %}
+  <div class="card"><p class="muted">This report has no running job.</p></div>{% endif %}
+{% endif %}
+</div>
+{% endblock %}
+{% block scripts %}{% if ready %}<script src="/static/report.js?v={{ version }}" defer></script>{% endif %}{% endblock %}

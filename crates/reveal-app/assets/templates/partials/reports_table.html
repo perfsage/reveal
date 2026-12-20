@@ -1,0 +1,55 @@
+<div id="reports-table"{% if any_active %} hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page }}&per_page={{ per_page }}" hx-trigger="every 3s" hx-target="this" hx-swap="outerHTML"{% endif %}>
+{% if items %}
+<div class="table-wrap">
+<table class="data-table">
+  <thead><tr>
+    <th class="col-check"><span class="sr-only">Select</span></th>
+    {% for key, label in [("name", "Name"), ("created_at", "Created"), ("rows", "Samples"), ("size", "Size")] %}
+    <th><a class="sort-link" href="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ key }}&order={% if sort == key and order == 'desc' %}asc{% else %}desc{% endif %}"
+           hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ key }}&order={% if sort == key and order == 'desc' %}asc{% else %}desc{% endif %}"
+           hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">{{ label }}{% if sort == key %} <span aria-hidden="true">{% if order == "asc" %}▲{% else %}▼{% endif %}</span>{% endif %}</a></th>
+    {% endfor %}
+    <th>Source</th><th>Status</th><th class="col-actions"></th>
+  </tr></thead>
+  <tbody>
+  {% for r in items %}
+  <tr data-report-id="{{ r.id }}" data-report-name="{{ r.name }}">
+    <td class="col-check"><input type="checkbox" class="cmp-check" value="{{ r.id }}" aria-label="Select {{ r.name }} for comparison"{% if r.status != "ready" %} disabled{% endif %}></td>
+    <td><a class="row-title" href="/reports/{{ r.id }}">{{ r.name }}</a><div class="muted small mono">{{ r.source_filename }}</div></td>
+    <td>{{ r.created_at | datetime_h }}</td>
+    <td>{{ r.parsed_row_count | thousands }}{% if r.error_row_count %}<div class="muted small">{{ r.error_row_count | thousands }} skipped</div>{% endif %}</td>
+    <td>{{ r.size_bytes | bytes_h }}</td>
+    <td><span class="chip chip-tool tool-{{ r.tool }}">{{ r.tool }}</span></td>
+    <td><span class="badge badge-{{ r.status }}">{{ r.status }}</span></td>
+    <td class="col-actions">
+      <a class="btn btn-outline btn-sm" href="/reports/{{ r.id }}">Open</a>
+      <button type="button" class="btn btn-ghost btn-sm" data-action="rename">Rename</button>
+      <button type="button" class="btn btn-ghost btn-sm danger" data-action="delete">Delete</button>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if pages > 1 %}
+<nav class="pagination" aria-label="Pages">
+  {% if page > 1 %}<a class="btn btn-outline btn-sm" href="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page - 1 }}"
+     hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page - 1 }}" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">← Prev</a>{% endif %}
+  <span class="muted small">Page {{ page }} of {{ pages }} · {{ total | thousands }} reports</span>
+  {% if page < pages %}<a class="btn btn-outline btn-sm" href="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page + 1 }}"
+     hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page + 1 }}" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">Next →</a>{% endif %}
+</nav>
+{% endif %}
+{% else %}
+<div class="empty-state">
+  {% if q or status %}
+  <p class="lead">No reports match your filters.</p>
+  <p><a href="/reports" class="btn btn-outline">Clear filters</a></p>
+  {% else %}
+  <p class="lead">No reports yet.</p>
+  <p class="muted">Upload a JMeter, k6, Locust or Gatling result file to get started.</p>
+  <a href="/" class="btn btn-primary">Analyse your first file</a>
+  {% endif %}
+</div>
+{% endif %}
+</div>

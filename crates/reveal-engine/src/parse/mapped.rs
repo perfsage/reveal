@@ -314,6 +314,9 @@ impl MappedCsv {
                 success = Some(exc.iter().all(u8::is_ascii_whitespace));
             }
         }
+        if success.is_none() && self.ts_mode == TsMode::Fractional {
+            success = code.parse::<u16>().ok().filter(|c| (100..600).contains(c)).map(|c| c < 400);
+        }
 
         let mut s = SampleRef::new(ts, elapsed, label);
         s.response_code = code;
@@ -435,6 +438,28 @@ mod tests {
         p.parse_block(b"1700000000.250,/home,12.6,True\n", &mut sink);
         assert_eq!(sink.rows[0].0, 1_700_000_000_250);
         assert_eq!(sink.rows[0].1, 13);
+    }
+
+    #[test]
+    fn generic_csv_derives_success_from_the_http_status_when_no_flag_is_mapped() {
+        let header = vec!["t".to_string(), "ms".to_string(), "name".to_string(), "http".to_string()];
+        let m = GenericMapping {
+            timestamp: Some("t".into()),
+            elapsed: Some("ms".into()),
+            label: Some("name".into()),
+            response_code: Some("http".into()),
+            ..Default::default()
+        };
+        let p = MappedCsv {
+            delim: b',',
+            cols: m.to_cols(&header).unwrap(),
+            elapsed_scale: 1.0,
+            ts_mode: TsMode::Fractional,
+        };
+        let mut sink = Collect::default();
+        p.parse_block(b"1700000000000,5,/a,200\n1700000000100,5,/a,404\n1700000000200,5,/a,500\n1700000000300,5,/a,Non HTTP\n", &mut sink);
+        let ok: Vec<Option<bool>> = sink.rows.iter().map(|r| r.3).collect();
+        assert_eq!(ok, vec![Some(true), Some(false), Some(false), None]);
     }
 
     #[test]

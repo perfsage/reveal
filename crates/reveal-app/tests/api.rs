@@ -422,3 +422,96 @@ async fn data_not_ready_is_a_conflict() {
     let rid = s["report_id"].as_str().unwrap();
     assert_eq!(h.get(&format!("/api/reports/{rid}/analysis")).await.status, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn pages_render_for_every_report_state() {
+    let h = harness().await;
+    for path in ["/", "/reports", "/compare", "/settings"] {
+        let r = h.get(path).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+        assert!(r.text().contains("<!doctype html>") || r.text().contains("<!DOCTYPE html>"), "{path}");
+    }
+    let id = h.ready_report(3_000).await;
+    let page = h.get(&format!("/reports/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    assert!(page.text().contains("My run"));
+    assert!(page.text().contains("report.js"));
+    assert!(h.get("/").await.text().contains("My run"), "dashboard lists recent report");
+    assert!(h.get("/reports?q=My").await.text().contains("My run"));
+
+    let data = jtl(500);
+    let s = h
+        .json_req(Method::POST, "/api/uploads/sessions", json!({"filename": "w.jtl", "size": data.len()}))
+        .await
+        .json();
+    let pending = h.get(&format!("/reports/{}", s["report_id"].as_str().unwrap())).await;
+    assert_eq!(pending.status, StatusCode::OK, "{}", pending.text());
+    assert!(!pending.text().contains("report.js"), "unfinished reports show progress, not charts");
+
+    let hx =
+        Request::get("/reports?q=nothing-matches").header("HX-Request", "true").body(Body::empty()).unwrap();
+    let frag = h.send(hx).await;
+    assert_eq!(frag.status, StatusCode::OK);
+    assert!(!frag.text().contains("<html"), "HTMX requests get the table fragment only");
+}
+
+#[tokio::test]
+async fn static_assets_are_cached_and_unknown_routes_are_404() {
+    let h = harness().await;
+    let first =
+        h.app.clone().oneshot(Request::get("/static/app.js").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert!(first.headers()["content-type"].to_str().unwrap().contains("javascript"));
+    let etag = first.headers()["etag"].to_str().unwrap().to_string();
+    let again = Request::get("/static/app.js").header("if-none-match", etag).body(Body::empty()).unwrap();
+    assert_eq!(h.send(again).await.status, StatusCode::NOT_MODIFIED);
+    assert_eq!(h.get("/static/nope.js").await.status, StatusCode::NOT_FOUND);
+
+    let page = h.get("/no-such-page").await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND);
+    assert!(page.text().contains("<html"));
+    let api = h.get("/api/no-such").await;
+    assert_eq!(api.status, StatusCode::NOT_FOUND);
+    assert!(api.json()["detail"].is_string());
+    assert_eq!(h.get("/reports/does-not-exist").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn compare_flags_regressions_between_two_runs() {
+    let h = harness().await;
+    let a = h.ready_report(4_000).await;
+    let b = h.ready_report(4_000).await;
+    let r = h.get(&format!("/api/compare?a={a}&b={b}")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["a"]["report"]["id"], a.as_str());
+    assert!(j["overall"].as_array().unwrap().len() >= 4, "{j}");
+    assert!(j["labels"].is_array() && j["only_a"].is_array() && j["only_b"].is_array());
+    assert!(j["summary"]["regressions"].is_u64());
+
+    assert_eq!(h.get(&format!("/api/compare?a={a}&b={a}")).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(h.get(&format!("/api/compare?a={a}&b=missing")).await.status, StatusCode::NOT_FOUND);
+    let data = jtl(100);
+    let s = h
+        .json_req(Method::POST, "/api/uploads/sessions", json!({"filename": "w.jtl", "size": data.len()}))
+        .await
+        .json();
+    let pending = s["report_id"].as_str().unwrap();
+    assert_eq!(h.get(&format!("/api/compare?a={a}&b={pending}")).await.status, StatusCode::CONFLICT);
+    assert_eq!(h.get(&format!("/compare?a={a}&b={b}")).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn htmx_upload_and_paste_return_a_progress_fragment() {
+    let h = harness().await;
+    let csv = String::from_utf8(jtl(300)).unwrap();
+    let enc: String = csv.bytes().map(|b| format!("%{b:02X}")).collect();
+    let req = Request::post("/api/uploads/paste")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("HX-Request", "true")
+        .body(Body::from(format!("content={enc}&name=pasted")))
+        .unwrap();
+    let r = h.send(req).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("data-job-progress"), "{}", r.text());
+}

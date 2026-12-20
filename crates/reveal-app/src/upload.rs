@@ -49,8 +49,12 @@ pub struct Started {
 }
 
 impl Started {
-    fn accepted(self) -> Response {
-        (StatusCode::ACCEPTED, Json(self)).into_response()
+    /// JSON 202 for API callers; the live progress card for HTMX requests.
+    fn accepted(self, headers: &HeaderMap) -> AppResult<Response> {
+        if headers.contains_key("hx-request") {
+            return Ok(crate::web::progress_fragment(&self.job_id, &self.report_id)?.into_response());
+        }
+        Ok((StatusCode::ACCEPTED, Json(self)).into_response())
     }
 }
 
@@ -258,7 +262,7 @@ async fn upload_file(
     let started = started.ok_or_else(|| AppError::BadRequest("Multipart body has no 'file' part".into()))?;
     st.db.set_report_size(&started.report_id, sent as i64).await?;
     fail_if_ingest_failed(&st, &started.job_id, SETTLE).await?;
-    Ok(started.accepted())
+    started.accepted(&headers)
 }
 
 #[derive(Deserialize)]
@@ -268,7 +272,11 @@ struct PasteForm {
 }
 
 /// `POST /api/uploads/paste` — pasted text.
-async fn paste(State(st): State<AppState>, Form(form): Form<PasteForm>) -> AppResult<Response> {
+async fn paste(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PasteForm>,
+) -> AppResult<Response> {
     if form.content.chars().count() < MIN_PASTE_CHARS {
         return Err(AppError::BadRequest(format!(
             "Pasted content is too short (minimum {MIN_PASTE_CHARS} characters)"
@@ -287,7 +295,7 @@ async fn paste(State(st): State<AppState>, Form(form): Form<PasteForm>) -> AppRe
         tx.finish();
     }
     fail_if_ingest_failed(&st, &started.job_id, SETTLE).await?;
-    Ok(started.accepted())
+    started.accepted(&headers)
 }
 
 // ---- chunked, resumable sessions ----------------------------------------

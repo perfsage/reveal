@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% block title %}PerfSage Reveal · Load-test analysis{% endblock %}
+{% block content %}
+<section class="hero">
+  <h1>Understand a load test in seconds.</h1>
+  <p class="lead">Drop a results file from JMeter, k6, Locust or Gatling. Files of 20&nbsp;GB and more are streamed, never loaded into memory.</p>
+</section>
+
+<div class="stat-row">
+  <div class="stat"><span class="stat-label">Reports</span><span class="stat-value">{{ total | thousands }}</span></div>
+  <div class="stat"><span class="stat-label">Ready</span><span class="stat-value ok">{{ ready | thousands }}</span></div>
+  <div class="stat"><span class="stat-label">Processing</span><span class="stat-value warn">{{ processing | thousands }}</span></div>
+  {% if failed %}<div class="stat"><span class="stat-label">Failed</span><span class="stat-value bad">{{ failed | thousands }}</span></div>{% endif %}
+</div>
+
+<section class="card" id="upload-card" data-max-bytes="{{ max_upload_bytes }}">
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab active" role="tab" data-tab="upload" aria-selected="true">Upload file</button>
+    <button type="button" class="tab" role="tab" data-tab="paste" aria-selected="false">Paste content</button>
+  </div>
+
+  <div id="tab-upload" class="tab-panel">
+    <div class="drop-zone" id="drop-zone" tabindex="0" role="button" aria-label="Choose a results file">
+      <svg viewBox="0 0 24 24" width="36" height="36" aria-hidden="true"><path fill="currentColor" d="M19 18H6a4 4 0 0 1-.7-7.94A6 6 0 0 1 16.9 8.5 4.8 4.8 0 0 1 19 18Zm-6-7.6V15h-2v-4.6l-1.8 1.8L7.8 10.8 12 6.6l4.2 4.2-1.4 1.4L13 10.4Z"/></svg>
+      <p class="drop-title">Drop your results file here, or click to browse</p>
+      <p class="muted small">.jtl · .csv · .xml · .json · .log · .gz · .zst</p>
+      <input type="file" id="file-input" hidden>
+    </div>
+
+    <div id="file-chosen" class="file-chosen" hidden>
+      <div><strong id="file-name"></strong> <span class="muted" id="file-size"></span></div>
+      <button type="button" class="btn btn-ghost btn-sm" id="file-clear">Remove</button>
+    </div>
+
+    <div class="form-grid">
+      <label>Report name <span class="muted">(optional)</span>
+        <input type="text" id="upload-name" placeholder="e.g. Black Friday load test">
+      </label>
+      <label>Format
+        <select id="upload-format">
+          <option value="">Auto-detect</option>
+          {% for f in formats %}<option value="{{ f.id }}">{{ f.tool }} — {{ f.label }}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+
+    <div id="mapping-panel" class="mapping-panel" hidden>
+      <h3>Map your columns</h3>
+      <p class="muted small">Tell Reveal which column holds what. Only timestamp, elapsed and label are required.</p>
+      <div class="form-grid mapping-grid" id="mapping-grid"></div>
+    </div>
+
+    <div class="upload-actions">
+      <button type="button" class="btn btn-primary" id="upload-start" disabled>Analyse</button>
+    </div>
+    <div class="alert alert-error" id="upload-error" hidden></div>
+    <div id="upload-progress"></div>
+  </div>
+
+  <div id="tab-paste" class="tab-panel" hidden>
+    <form hx-post="/api/uploads/paste" hx-target="#paste-result" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
+      <textarea name="content" rows="10" class="mono" placeholder="Paste results here (CSV, JSON lines, XML)…" aria-label="Pasted results"></textarea>
+      <div class="paste-row">
+        <input type="text" name="name" placeholder="Report name (optional)" aria-label="Report name">
+        <button class="btn btn-primary" type="submit">Analyse</button>
+      </div>
+    </form>
+    <div id="paste-result"></div>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Supported sources</h2>
+  <div class="source-grid">
+    <div><span class="chip chip-tool tool-jmeter">JMeter</span><p class="muted small">CSV and XML JTL, any column order.</p></div>
+    <div><span class="chip chip-tool tool-k6">k6</span><p class="muted small"><code>--out json</code> and <code>--out csv</code>.</p></div>
+    <div><span class="chip chip-tool tool-locust">Locust</span><p class="muted small">Per-request log (<code>reveal_locust.py</code>) or <code>--csv</code> stats history.</p></div>
+    <div><span class="chip chip-tool tool-gatling">Gatling</span><p class="muted small"><code>simulation.log</code>.</p></div>
+    <div><span class="chip chip-tool tool-generic">Any CSV</span><p class="muted small">Map the columns once, in the browser.</p></div>
+  </div>
+</section>
+
+<template id="progress-template">{% include "partials/progress.html" %}</template>
+
+{% if recent %}
+<section class="card">
+  <div class="card-head"><h2>Recent reports</h2><a href="/reports" class="btn btn-ghost btn-sm">View all →</a></div>
+  <div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Name</th><th>Source</th><th>Samples</th><th>Created</th><th>Status</th><th></th></tr></thead>
+    <tbody>
+    {% for r in recent %}
+    <tr>
+      <td><a class="row-title" href="/reports/{{ r.id }}">{{ r.name }}</a><div class="muted small mono">{{ r.source_filename }}</div></td>
+      <td><span class="chip chip-tool tool-{{ r.tool }}">{{ r.tool }}</span></td>
+      <td>{{ r.parsed_row_count | thousands }}</td>
+      <td>{{ r.created_at | datetime_h }}</td>
+      <td><span class="badge badge-{{ r.status }}">{{ r.status }}</span></td>
+      <td><a class="btn btn-outline btn-sm" href="/reports/{{ r.id }}">Open</a></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endif %}
+{% endblock %}

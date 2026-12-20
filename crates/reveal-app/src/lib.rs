@@ -13,3 +13,4 @@ pub mod jobs;
 pub mod migrate;
 pub mod state;
 pub mod upload;
+pub mod web;
