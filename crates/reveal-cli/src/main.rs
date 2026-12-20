@@ -18,6 +18,24 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run the web server (settings come from the environment / `.env`).
+    Serve {
+        /// Bind address (overrides HOST).
+        #[arg(long)]
+        host: Option<String>,
+        /// Port (overrides PORT).
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Import 1.x reports (samples.parquet) into the 2.0 bundle format.
+    Migrate {
+        /// Data directory (default: DATA_DIR or ./data).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// SQLite database path (default: from DATABASE_URL, else <data-dir>/../data/perfsage.db).
+        #[arg(long)]
+        database: Option<PathBuf>,
+    },
     /// Print chart data from a report bundle as JSON (all charts unless `--id` is given).
     Chart {
         /// Report bundle written by `analyze`.
@@ -113,6 +131,40 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::Serve { host, port } => {
+            let mut settings = reveal_app::config::Settings::from_env().map_err(|e| e.to_string())?;
+            if let Some(h) = host {
+                settings.host = h;
+            }
+            if let Some(p) = port {
+                settings.port = p;
+            }
+            reveal_app::app::serve_blocking(settings)
+        }
+        Command::Migrate { data_dir, database } => {
+            let data_dir = data_dir
+                .or_else(|| std::env::var_os("DATA_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("data"));
+            let db_path = match database {
+                Some(p) => p,
+                None => match std::env::var("DATABASE_URL") {
+                    Ok(url) => reveal_app::config::database_path_from_url(&url),
+                    Err(_) => data_dir.join("perfsage.db"),
+                },
+            };
+            let summary = reveal_app::app::migrate_blocking(&data_dir, &db_path)?;
+            eprintln!(
+                "migrated {}, skipped {} (already migrated or no data), failed {}",
+                summary.migrated,
+                summary.skipped,
+                summary.failed.len()
+            );
+            if summary.failed.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{} report(s) failed to migrate", summary.failed.len()))
+            }
+        }
         Command::Chart { bundle: path, ids, labels, from, to, max_points, stats } => {
             let report = bundle::load(&path).map_err(|e| e.to_string())?;
             let analysis = analyze(&report, &SloConfig::default());

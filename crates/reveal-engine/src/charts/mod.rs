@@ -523,6 +523,39 @@ pub(crate) fn thousands(n: u64) -> String {
     out
 }
 
+/// One catalog entry: a chart and whether this report can show it.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogEntry {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub blurb: &'static str,
+    pub section: &'static str,
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+/// Every chart with its availability for `report`.
+pub fn catalog(report: &Report) -> Vec<CatalogEntry> {
+    CHARTS
+        .iter()
+        .map(|c| {
+            let reason = if report.totals.rows == 0 {
+                Some("The report has no samples.".to_string())
+            } else {
+                missing(c.needs, report).map(|r| format!("Not available for this source: {r}."))
+            };
+            CatalogEntry {
+                id: c.id,
+                title: c.title,
+                blurb: c.blurb,
+                section: c.section,
+                available: reason.is_none(),
+                reason,
+            }
+        })
+        .collect()
+}
+
 /// Builds one chart.
 pub fn build(
     report: &Report,

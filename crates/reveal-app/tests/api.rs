@@ -1,0 +1,424 @@
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use reveal_app::app::{build_state, router};
+use reveal_app::config::Settings;
+use reveal_engine::gen::{write_to, GenSpec, Limit};
+use reveal_engine::model::FormatKind;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tower::ServiceExt;
+
+struct Harness {
+    app: Router,
+    _dir: tempfile::TempDir,
+}
+
+async fn harness_with(max_upload: u64) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        debug: false,
+        database_url: dir.path().join("t.db").display().to_string(),
+        data_dir: dir.path().join("data"),
+        secret: "test-secret".into(),
+        max_upload_bytes: max_upload,
+        host: "127.0.0.1".into(),
+        port: 0,
+    };
+    let st = build_state(settings).await.unwrap();
+    Harness { app: router(st), _dir: dir }
+}
+
+async fn harness() -> Harness {
+    harness_with(1 << 30).await
+}
+
+fn jtl(rows: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_to(&GenSpec::new(FormatKind::JmeterCsv, rows), &mut out, Limit::Rows(rows)).unwrap();
+    out
+}
+
+struct Resp {
+    status: StatusCode,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(&self.body)))
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+impl Harness {
+    async fn send(&self, req: Request<Body>) -> Resp {
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+        Resp { status, body }
+    }
+    async fn get(&self, uri: &str) -> Resp {
+        self.send(Request::get(uri).body(Body::empty()).unwrap()).await
+    }
+    async fn json_req(&self, method: Method, uri: &str, body: Value) -> Resp {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.send(req).await
+    }
+    async fn form(&self, uri: &str, body: &str) -> Resp {
+        let req = Request::post(uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.send(req).await
+    }
+    async fn upload(&self, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        let boundary = "XBOUNDARYX";
+        let mut body: Vec<u8> = Vec::new();
+        for (k, v) in fields {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                    .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(content);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req = Request::post("/api/uploads/upload")
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(body))
+            .unwrap();
+        self.send(req).await
+    }
+    /// Polls the job until it reaches a terminal status.
+    async fn finish(&self, job_id: &str) -> Value {
+        for _ in 0..400 {
+            let j = self.get(&format!("/api/jobs/{job_id}")).await.json();
+            if matches!(j["status"].as_str(), Some("done" | "failed" | "cancelled")) {
+                return j;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("job {job_id} did not finish");
+    }
+    async fn ready_report(&self, rows: u64) -> String {
+        let up = self.upload("run.jtl", &jtl(rows), &[("name", "My run")]).await;
+        assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+        let ids = up.json();
+        let job = self.finish(ids["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "done", "{job}");
+        ids["report_id"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test]
+async fn healthz_reports_ok() {
+    let h = harness().await;
+    let r = h.get("/healthz").await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["status"], "ok");
+}
+
+#[tokio::test]
+async fn upload_ingests_and_serves_report_analysis_and_charts() {
+    let h = harness().await;
+    let id = h.ready_report(20_000).await;
+
+    let rep = h.get(&format!("/api/reports/{id}")).await.json();
+    assert_eq!(rep["status"], "ready");
+    assert_eq!(rep["name"], "My run");
+    assert_eq!(rep["parsed_row_count"], 20_000);
+    assert_eq!(rep["tool"], "jmeter");
+    assert_eq!(rep["format_display"], "JMeter CSV (JTL)");
+    assert_eq!(rep["slo"]["p99_ms"], 3000.0);
+
+    let a = h.get(&format!("/api/reports/{id}/analysis")).await.json();
+    assert_eq!(a["overall"]["rows"], 20_000);
+    assert!(a["verdict"].is_string());
+    let strict = h.get(&format!("/api/reports/{id}/analysis?p99_ms=1")).await.json();
+    assert_eq!(strict["config"]["p99_ms"], 1.0);
+    assert_eq!(strict["slo_pass"], false);
+
+    let cat = h.get(&format!("/api/reports/{id}/charts")).await.json();
+    assert_eq!(cat["charts"].as_array().unwrap().len(), 29);
+
+    let c = h.get(&format!("/api/reports/{id}/charts/fig-rt-time")).await;
+    assert_eq!(c.status, StatusCode::OK, "{}", c.text());
+    let c = c.json();
+    assert_eq!(c["status"], "ok");
+    assert!(c["option"]["series"].is_array());
+
+    let labels = h.get(&format!("/api/reports/{id}/labels")).await.json();
+    let first = labels["labels"][0]["label"].as_str().unwrap().to_string();
+    let uri = format!(
+        "/api/reports/{id}/charts/fig-throughput?label={}&from={}&to={}",
+        first.replace(' ', "%20"),
+        labels["start_ms"],
+        labels["end_ms"]
+    );
+    assert_eq!(h.get(&uri).await.status, StatusCode::OK);
+
+    assert_eq!(h.get(&format!("/api/reports/{id}/charts/nope")).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        h.get(&format!("/api/reports/{id}/charts/fig-throughput?label=__missing__")).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn report_list_search_sort_rename_slo_and_delete() {
+    let h = harness().await;
+    let a = h.ready_report(2_000).await;
+    let b = h.ready_report(3_000).await;
+
+    let list = h.get("/api/reports?sort=rows&order=asc").await.json();
+    assert_eq!(list["total"], 2);
+    assert_eq!(list["items"][0]["id"], a.as_str());
+    assert_eq!(list["counts"]["ready"], 2);
+    assert_eq!(h.get("/api/reports?q=nothing-matches").await.json()["total"], 0);
+    assert_eq!(h.get("/api/reports?sort=bogus").await.status, StatusCode::BAD_REQUEST);
+
+    let p = h
+        .json_req(
+            Method::PATCH,
+            &format!("/api/reports/{b}"),
+            json!({"name": "Renamed", "slo": {"p99_ms": 77}}),
+        )
+        .await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text());
+    assert_eq!(p.json()["name"], "Renamed");
+    assert_eq!(p.json()["slo"]["p99_ms"], 77.0);
+    assert_eq!(h.get(&format!("/api/reports/{b}/analysis")).await.json()["config"]["p99_ms"], 77.0);
+    assert_eq!(h.get(&format!("/api/reports/{a}/analysis")).await.json()["config"]["p99_ms"], 3000.0);
+    let cleared = h.json_req(Method::PATCH, &format!("/api/reports/{b}"), json!({"slo": null})).await.json();
+    assert_eq!(cleared["slo"]["p99_ms"], 3000.0);
+    let bad = h.json_req(Method::PATCH, &format!("/api/reports/{b}"), json!({"slo": {"p90_ms": -5}})).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+
+    let del = h.send(Request::delete(format!("/api/reports/{a}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT);
+    assert_eq!(h.get(&format!("/api/reports/{a}")).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(h.get(&format!("/api/reports/{a}/analysis")).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn flush_keeps_recent_reports() {
+    let h = harness().await;
+    for _ in 0..3 {
+        h.ready_report(1_500).await;
+    }
+    let r = h.send(Request::post("/api/reports/flush?keep_recent=1").body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json(), json!({"deleted": 2, "keep_recent": 1}));
+    assert_eq!(h.get("/api/reports").await.json()["total"], 1);
+}
+
+#[tokio::test]
+async fn upload_rejects_binary_oversized_and_unparseable_files() {
+    let h = harness_with(2_000).await;
+    let bin = h.upload("x.png", &[0x89, b'P', b'N', b'G', 0, 1, 2, 3, 0, 0], &[]).await;
+    assert_eq!(bin.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", bin.text());
+    let big = h.upload("big.jtl", &jtl(500), &[]).await;
+    assert_eq!(big.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", big.text());
+
+    let h = harness().await;
+    let junk = h.upload("junk.csv", b"foo,bar,baz\n1,2,3\n4,5,6\n", &[]).await;
+    assert_eq!(junk.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", junk.text());
+    assert!(
+        junk.json()["detail"].as_str().unwrap().contains("junk.csv")
+            || junk.json()["detail"].as_str().unwrap().len() > 10
+    );
+}
+
+#[tokio::test]
+async fn gzip_uploads_are_decoded_on_the_fly() {
+    use std::io::Write;
+    let h = harness().await;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&jtl(5_000)).unwrap();
+    let up = h.upload("run.jtl.gz", &gz.finish().unwrap(), &[]).await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+    let ids = up.json();
+    assert_eq!(h.finish(ids["job_id"].as_str().unwrap()).await["status"], "done");
+    let rep = h.get(&format!("/api/reports/{}", ids["report_id"].as_str().unwrap())).await.json();
+    assert_eq!(rep["parsed_row_count"], 5_000);
+}
+
+#[tokio::test]
+async fn paste_endpoint_validates_and_ingests() {
+    let h = harness().await;
+    assert_eq!(h.form("/api/uploads/paste", "content=short").await.status, StatusCode::BAD_REQUEST);
+    let csv = String::from_utf8(jtl(300)).unwrap();
+    let enc: String = csv.bytes().map(|b| format!("%{b:02X}")).collect();
+    let r = h.form("/api/uploads/paste", &format!("content={enc}&name=pasted")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(h.finish(r.json()["job_id"].as_str().unwrap()).await["status"], "done");
+}
+
+#[tokio::test]
+async fn chunked_session_resumes_and_reports_offset_gaps() {
+    let h = harness().await;
+    let data = jtl(10_000);
+    let s = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "big.jtl", "size": data.len(), "name": "chunked"}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.text());
+    let s = s.json();
+    let sid = s["session_id"].as_str().unwrap().to_string();
+    let third = data.len() / 3;
+
+    let put = |offset: usize, slice: &[u8]| {
+        Request::put(format!("/api/uploads/sessions/{sid}?offset={offset}"))
+            .body(Body::from(slice.to_vec()))
+            .unwrap()
+    };
+    let r = h.send(put(0, &data[..third])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["offset"], third);
+
+    let gap = h.send(put(third + 100, &data[third + 100..2 * third])).await;
+    assert_eq!(gap.status, StatusCode::CONFLICT);
+    assert_eq!(gap.json()["offset"], third);
+
+    // Overlapping retry: the first 50 bytes were already received.
+    let r = h.send(put(third - 50, &data[third - 50..2 * third])).await;
+    assert_eq!(r.json()["offset"], 2 * third);
+    let status = h.get(&format!("/api/uploads/sessions/{sid}")).await.json();
+    assert_eq!(status["offset"], 2 * third);
+
+    let r = h.send(put(2 * third, &data[2 * third..])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["complete"], true);
+    assert_eq!(h.finish(s["job_id"].as_str().unwrap()).await["status"], "done");
+    let rep = h.get(&format!("/api/reports/{}", s["report_id"].as_str().unwrap())).await.json();
+    assert_eq!(rep["parsed_row_count"], 10_000);
+    assert_eq!(rep["size_bytes"], data.len());
+    assert_eq!(h.get(&format!("/api/uploads/sessions/{sid}")).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn deleted_session_cancels_the_job_instead_of_saving_partial_data() {
+    let h = harness().await;
+    let data = jtl(5_000);
+    let s = h
+        .json_req(Method::POST, "/api/uploads/sessions", json!({"filename": "p.jtl", "size": data.len()}))
+        .await
+        .json();
+    let sid = s["session_id"].as_str().unwrap();
+    let r = h
+        .send(
+            Request::put(format!("/api/uploads/sessions/{sid}?offset=0"))
+                .body(Body::from(data[..data.len() / 2].to_vec()))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let del =
+        h.send(Request::delete(format!("/api/uploads/sessions/{sid}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT);
+    let job = h.finish(s["job_id"].as_str().unwrap()).await;
+    assert!(matches!(job["status"].as_str(), Some("cancelled" | "failed")), "{job}");
+    let rep = h.get(&format!("/api/reports/{}", s["report_id"].as_str().unwrap())).await.json();
+    assert_eq!(rep["status"], "failed");
+}
+
+#[tokio::test]
+async fn job_events_stream_ends_with_done() {
+    let h = harness().await;
+    let up = h.upload("run.jtl", &jtl(30_000), &[]).await.json();
+    let job_id = up["job_id"].as_str().unwrap();
+    let events = h.get(&format!("/api/jobs/{job_id}/events")).await;
+    assert_eq!(events.status, StatusCode::OK);
+    let text = events.text();
+    let last = text.lines().rfind(|l| l.starts_with("data:")).expect("at least one event");
+    let v: Value = serde_json::from_str(last.trim_start_matches("data:").trim()).unwrap();
+    assert_eq!(v["phase"], "done", "{text}");
+    assert_eq!(v["pct"], 100.0);
+    // After completion the same endpoint still answers from the database.
+    assert_eq!(h.get("/api/jobs/missing/events").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn settings_save_keys_and_defaults() {
+    let h = harness().await;
+    let s = h.get("/api/settings").await.json();
+    assert_eq!(s["ai_providers"]["openai"], false);
+    let r = h.form("/api/settings/ai-key", "provider=openai&api_key=sk-test").await;
+    assert!(r.text().contains("Openai key saved"), "{}", r.text());
+    assert!(h
+        .form("/api/settings/ai-key", "provider=bogus&api_key=x")
+        .await
+        .text()
+        .contains("Invalid provider"));
+    assert!(h
+        .form("/api/settings/ai-key", "provider=openai&api_key=")
+        .await
+        .text()
+        .contains("cannot be empty"));
+    assert_eq!(h.get("/api/settings").await.json()["ai_providers"]["openai"], true);
+
+    assert!(h
+        .form("/api/settings/slo", "p90_ms=200&p99_ms=900&error_rate_pct=2&apdex_t=0.3")
+        .await
+        .text()
+        .contains("SLO defaults saved"));
+    let id = h.ready_report(2_000).await;
+    let a = h.get(&format!("/api/reports/{id}/analysis")).await.json();
+    assert_eq!(a["config"]["p90_ms"], 200.0);
+    assert_eq!(a["config"]["apdex_t"], 0.3);
+}
+
+#[tokio::test]
+async fn ai_generate_without_a_key_explains_how_to_configure() {
+    let h = harness().await;
+    let id = h.ready_report(1_500).await;
+    let r = h.send(Request::post(format!("/api/ai/{id}/generate")).body(Body::empty()).unwrap()).await;
+    assert!(r.text().contains("No AI provider configured"), "{}", r.text());
+    assert_eq!(
+        h.send(Request::post("/api/ai/nope/generate").body(Body::empty()).unwrap()).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn rejected_rows_are_listed_with_reasons() {
+    let h = harness().await;
+    let mut data = jtl(1_000);
+    data.extend_from_slice(b"garbage,line\nnot,a,sample\n");
+    let up = h.upload("mixed.jtl", &data, &[]).await.json();
+    assert_eq!(h.finish(up["job_id"].as_str().unwrap()).await["status"], "done");
+    let id = up["report_id"].as_str().unwrap();
+    let rep = h.get(&format!("/api/reports/{id}")).await.json();
+    assert!(rep["error_row_count"].as_u64().unwrap() >= 2, "{rep}");
+    let rej = h.get(&format!("/api/reports/{id}/rejected")).await.json();
+    assert!(!rej["reasons"].as_array().unwrap().is_empty());
+    assert!(!rej["samples"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn data_not_ready_is_a_conflict() {
+    let h = harness().await;
+    let data = jtl(1_000);
+    let s = h
+        .json_req(Method::POST, "/api/uploads/sessions", json!({"filename": "w.jtl", "size": data.len()}))
+        .await
+        .json();
+    let rid = s["report_id"].as_str().unwrap();
+    assert_eq!(h.get(&format!("/api/reports/{rid}/analysis")).await.status, StatusCode::CONFLICT);
+}

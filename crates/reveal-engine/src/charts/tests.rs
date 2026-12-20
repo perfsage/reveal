@@ -214,3 +214,18 @@ fn heatmap_counts_cover_every_request() {
         f.option["series"][0]["data"].as_array().unwrap().iter().map(|p| p[2].as_u64().unwrap()).sum();
     assert_eq!(ft, rep.per_label[0].count);
 }
+
+#[test]
+fn catalog_lists_every_chart_and_explains_unavailable_ones() {
+    let mut rep = Rollup::new(1);
+    rep.add(&sample(1_000, "a", 10, None));
+    rep.add(&sample(2_000, "a", 20, None));
+    let mut rep = rep.finish(meta());
+    rep.prepare();
+    let cat = catalog(&rep);
+    assert_eq!(cat.len(), CHARTS.len());
+    let bytes = cat.iter().find(|c| c.id == "fig-bytes").unwrap();
+    assert!(!bytes.available);
+    assert!(bytes.reason.as_deref().unwrap().starts_with("Not available for this source:"));
+    assert!(cat.iter().find(|c| c.id == "fig-rt-time").unwrap().available);
+}

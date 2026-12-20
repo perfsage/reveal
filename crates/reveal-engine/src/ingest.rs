@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -55,6 +56,8 @@ pub struct IngestOptions {
     pub quarantine_path: Option<PathBuf>,
     pub source_name: String,
     pub total_bytes: Option<u64>,
+    /// Set to stop the ingest early; it then fails with [`IngestError::Cancelled`].
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for IngestOptions {
@@ -67,6 +70,7 @@ impl Default for IngestOptions {
             quarantine_path: None,
             source_name: "input".into(),
             total_bytes: None,
+            cancel: None,
         }
     }
 }
@@ -158,20 +162,25 @@ impl RowSink for WorkerSink<'_> {
     }
 }
 
+/// Wraps `reader` in a gzip or zstd decoder when its first bytes say so.
+pub fn auto_decode(mut reader: Box<dyn Read + Send>) -> io::Result<Box<dyn Read + Send>> {
+    let mut magic = Vec::with_capacity(4);
+    read_up_to(&mut *reader, &mut magic, 4)?;
+    let replay = io::Cursor::new(magic.clone()).chain(reader);
+    Ok(if magic.len() >= 2 && magic[..2] == [0x1f, 0x8b] {
+        Box::new(flate2::read::MultiGzDecoder::new(io::BufReader::with_capacity(1 << 20, replay)))
+    } else if magic.len() >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        Box::new(zstd::stream::read::Decoder::new(replay)?)
+    } else {
+        Box::new(replay)
+    })
+}
+
 fn open_decoded(path: &Path) -> Result<(Box<dyn Read + Send>, u64), IngestError> {
     let what = format!("{}", path.display());
-    let mut file = File::open(path).map_err(io_err(&what))?;
+    let file = File::open(path).map_err(io_err(&what))?;
     let size = file.metadata().map_err(io_err(&what))?.len();
-    let mut magic = [0u8; 4];
-    let n = file.read(&mut magic).map_err(io_err(&what))?;
-    io::Seek::seek(&mut file, io::SeekFrom::Start(0)).map_err(io_err(&what))?;
-    let reader: Box<dyn Read + Send> = if n >= 2 && magic[..2] == [0x1f, 0x8b] {
-        Box::new(flate2::read::MultiGzDecoder::new(io::BufReader::with_capacity(1 << 20, file)))
-    } else if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
-        Box::new(zstd::stream::read::Decoder::new(file).map_err(io_err(&what))?)
-    } else {
-        Box::new(file)
-    };
+    let reader = auto_decode(Box::new(file)).map_err(io_err(&what))?;
     Ok((reader, size))
 }
 
@@ -294,6 +303,10 @@ pub fn ingest_reader(
             });
         };
         loop {
+            if opts.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                read_err = Some(IngestError::Cancelled);
+                break;
+            }
             let want = opts.block_bytes;
             let got = match read_up_to(&mut *reader, &mut buf, want) {
                 Ok(n) => n,
@@ -390,6 +403,31 @@ mod tests {
 
     fn run(bytes: Vec<u8>, opts: IngestOptions) -> Result<IngestOutput, IngestError> {
         ingest_reader(Box::new(Cursor::new(bytes)), opts, &|_| {})
+    }
+
+    #[test]
+    fn cancel_flag_stops_the_ingest() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let opts = IngestOptions { cancel: Some(flag), ..IngestOptions::default() };
+        let err = run(gen_bytes(FormatKind::JmeterCsv, 20_000), opts).err().expect("cancelled");
+        assert!(matches!(err, IngestError::Cancelled), "{err}");
+    }
+
+    #[test]
+    fn auto_decode_handles_plain_gzip_and_zstd_streams() {
+        let plain = gen_bytes(FormatKind::JmeterCsv, 3_000);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&plain).unwrap();
+        let gz = gz.finish().unwrap();
+        let zst = zstd::stream::encode_all(&plain[..], 1).unwrap();
+        for bytes in [plain.clone(), gz, zst] {
+            let mut out = Vec::new();
+            auto_decode(Box::new(Cursor::new(bytes))).unwrap().read_to_end(&mut out).unwrap();
+            assert_eq!(out, plain);
+        }
+        let mut tiny = Vec::new();
+        auto_decode(Box::new(Cursor::new(vec![b'a']))).unwrap().read_to_end(&mut tiny).unwrap();
+        assert_eq!(tiny, b"a");
     }
 
     #[test]
