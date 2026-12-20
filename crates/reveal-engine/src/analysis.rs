@@ -1,7 +1,7 @@
 //! Run-level analysis derived from a frozen [`Report`]: KPIs, warmup, SLO / Apdex
 //! compliance, anomalies and rule-based recommendations.
 //!
-//! Rules and thresholds follow the 1.x Python implementation. Whole-run figures
+//! Rules and thresholds follow the 1.x releases. Whole-run figures
 //! (overall and per-label percentiles, Apdex) are exact; figures restricted to
 //! the steady-state window or to time buckets use the mergeable sketches
 //! (≤ 0.5 % relative error) and snap the window to the stored bucket width.

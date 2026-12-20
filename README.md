@@ -4,13 +4,13 @@
 
 ### Uncover what your load test really means
 
-**JMeter reports data. Reveal explains what to do next** — 29 expert charts, SLO verdicts, tail-latency callouts, and plain-English recommendations.
+**Your load tool reports data. Reveal explains what to do next.** JMeter, k6, Locust and Gatling results from files of 20 GB and more, 29 expert charts, SLO verdicts, tail-latency callouts and plain-English recommendations.
 
 <br />
 
 [![Docker Hub](https://img.shields.io/docker/v/aashu3201/reveal?label=Docker%20Hub&logo=docker&color=2496ED)](https://hub.docker.com/r/aashu3201/reveal)
 [![GitHub release](https://img.shields.io/github/v/release/perfsage/reveal?label=release&color=7c6af7)](https://github.com/perfsage/reveal/releases)
-[![Python](https://img.shields.io/badge/python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0B1F3A)](LICENSE)
 [![Website](https://img.shields.io/badge/perfsage.com-reveal-00d4aa)](https://perfsage.com/reveal/)
 
@@ -19,6 +19,8 @@
 [Try it in 60 seconds](#try-it-in-60-seconds) ·
 [Symptom → chart](#symptom--chart--kpi) ·
 [What you get](#what-you-get) ·
+[Formats](#supported-formats) ·
+[CI gate](#use-it-as-a-ci-gate) ·
 [Install](#installation) ·
 [Docs](https://perfsage.com/reveal/) ·
 [Playbook](https://perfsage.com/blog/perfsage-reveal-analysis-playbook-which-chart-when/)
@@ -35,7 +37,7 @@
 
 ## Try it in 60 seconds
 
-One container. No Redis setup. No toolchain glue.
+One container, one process. No Redis, no workers.
 
 ```bash
 docker pull aashu3201/reveal:latest
@@ -48,9 +50,25 @@ docker run -d \
   aashu3201/reveal:latest
 ```
 
-Open **[http://localhost:8000](http://localhost:8000)** → drop a `.jtl` / `.csv` / `.xml` → get answers.
+Open **[http://localhost:8000](http://localhost:8000)** → drop a results file → get answers.
 
-> Prefer compose or local Python? Jump to [Installation](#installation).
+> Prefer a single binary or compose? Jump to [Installation](#installation).
+
+---
+
+## Built for big files
+
+Reveal 2.0 is a Rust rewrite. A results file is streamed once, in parallel, into a few megabytes of mergeable statistics; every chart is then built from those statistics, never from the raw rows.
+
+| | |
+|---|---|
+| Largest file | **20 GB and more**, streamed and never held in memory (1.x topped out around 2 GB) |
+| Ingest speed | **700 to 910 MB/s** on an 8-core laptop |
+| A 20 GB file (153 million samples) | **22 s**, peak memory 870 MB |
+| Building all 29 charts | **under 100 ms even for that 20 GB file**, from the in-memory summary |
+| Browser payload per chart | under 400 KB, sampled and down-sampled to the screen width |
+
+Measured on an Apple M1 (8 cores, 16 GB) with `scripts/bench.sh`; run it yourself with `scripts/bench.sh 20GB`. Percentiles are exact per label and within 0.5 % for time buckets.
 
 ---
 
@@ -102,21 +120,23 @@ Full decision tree → [Field Notes #2 — The Reveal Playbook](https://perfsage
 | **Smart recommendations** | Tail-latency ratio, saturation knee, error spikes, SLO violations |
 | **SLO tracking** | Configurable thresholds, burn-rate timeline, compliance gauges |
 | **Optional AI narrative** | GPT-4, Claude, or Gemini — keys encrypted at rest |
-| **Shareable exports** | Self-contained HTML or print-quality PDF (charts embedded) |
-| **Persistent reports** | Survive restarts — SQLite + Parquet, paginated dashboard |
-| **Single Docker image** | Redis + worker + web bundled via supervisord |
+| **Shareable exports** | Self-contained HTML (works offline) or print-quality PDF with vector charts |
+| **Persistent reports** | Survive restarts: SQLite plus a compact `report.rvl` bundle per run |
+| **Compare runs** | Baseline vs candidate: regressions in latency, errors and throughput, per label |
+| **Zoom anywhere** | Global time brush and label filter; every chart reloads for the selection |
+| **One process** | A single static binary, or one Docker image; no Redis, no queue |
 
 ---
 
 ## Installation
 
-### Option 1 — Docker Hub *(fastest)*
+### Option 1: Docker Hub *(fastest)*
 
-See [Try it in 60 seconds](#-try-it-in-60-seconds) above.
+See [Try it in 60 seconds](#try-it-in-60-seconds) above.
 
-Image: [`aashu3201/reveal`](https://hub.docker.com/r/aashu3201/reveal) · tags: `latest`, semver (`0.1.1`), `sha-…`
+Image: [`aashu3201/reveal`](https://hub.docker.com/r/aashu3201/reveal) · tags: `latest`, semver (`2.0.0`), `sha-…` · `linux/amd64` and `linux/arm64`
 
-### Option 2 — Docker Compose *(teams / durable config)*
+### Option 2: Docker Compose *(teams / durable config)*
 
 ```bash
 git clone https://github.com/perfsage/reveal.git
@@ -130,45 +150,42 @@ docker compose up -d
 
 Open **http://localhost:8000** · logs: `docker compose logs -f`
 
-### Option 3 — Build from source
+### Option 3: Single binary
+
+Download `reveal-<version>-<platform>.tar.gz` from [Releases](https://github.com/perfsage/reveal/releases) (Linux and macOS, x86_64 and arm64), then:
 
 ```bash
-git clone https://github.com/perfsage/reveal.git
-cd reveal
-docker compose build && docker compose up -d
+PERFSAGE_SECRET="$(openssl rand -hex 24)" ./reveal serve
 ```
 
-Every push to `main` publishes to [Docker Hub](https://hub.docker.com/r/aashu3201/reveal).
+PDF export needs Chrome or Chromium on the machine (found automatically, or set `CHROME_BIN`). Everything else is built in.
 
-### Option 4 — Local Python development
+### Option 4: Build from source
 
 ```bash
 git clone https://github.com/perfsage/reveal.git && cd reveal
-python -m venv .venv && source .venv/bin/activate
-pip install -e ".[test]"
-
-docker run -d -p 6379:6379 redis:7-alpine
-
-export PERFSAGE_SECRET="your-32-char-secret-here"
-export REDIS_URL="redis://localhost:6379"
-
-# Terminal 1 — API + UI
-uvicorn perfsage.main:app --reload
-
-# Terminal 2 — background worker
-arq perfsage.core.jobs.queue.WorkerSettings
+cargo build --release -p reveal-cli      # needs a stable Rust toolchain
+PERFSAGE_SECRET="$(openssl rand -hex 24)" target/release/reveal serve
 ```
+
+### Upgrading from 1.x
+
+```bash
+reveal migrate --data-dir ./data         # converts existing reports in place, once
+```
+
+Reports keep their names, SLO overrides and AI insights. See the [CHANGELOG](CHANGELOG.md) for the three numbers that are computed differently in 2.0.
 
 ---
 
 ## Usage
 
 ```
-1. Upload   →  Drop .jtl / .csv / .xml (or paste)
-2. Analyze  →  Worker ingests → Parquet → expert analysis
-3. Explore  →  29 charts, KPIs, recommendations
-4. Export   →  HTML or PDF from the report page
-5. Manage   →  All Reports → paginate, flush old runs
+1. Upload   →  Drop a results file (any size), or paste a snippet
+2. Analyse  →  Streamed once; live progress, cancel any time
+3. Explore  →  Verdict, KPIs, 29 charts; brush a time range, filter labels
+4. Compare  →  Pick two runs and see what regressed
+5. Export   →  HTML or PDF from the report page
 ```
 
 **AI (optional):** Settings → provider + API key → **Generate AI Insights** on any report.
@@ -180,10 +197,11 @@ arq perfsage.core.jobs.queue.WorkerSettings
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PERFSAGE_SECRET` | *(required)* | Encrypts AI API keys — **must** be set |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | Bundled inside the Docker image |
 | `DATABASE_URL` | `sqlite:///./data/perfsage.db` | Report metadata |
-| `DATA_DIR` | `data` | Parquet, exports, uploads — **mount a volume** |
-| `MAX_UPLOAD_BYTES` | `2147483648` (2 GB) | Max upload size |
+| `DATA_DIR` | `data` | Report bundles and exports: **mount a volume** |
+| `MAX_UPLOAD_BYTES` | `68719476736` (64 GiB) | Max upload size; files are streamed, not buffered |
+| `HOST` / `PORT` | `0.0.0.0` / `8000` | Bind address |
+| `CHROME_BIN` | auto-detected | Chrome or Chromium for PDF export |
 | `DEBUG` | `false` | Verbose logging |
 
 ---
@@ -191,28 +209,44 @@ arq perfsage.core.jobs.queue.WorkerSettings
 ## Architecture
 
 ```
-Browser  (HTMX + Plotly.js)
+Browser  (HTMX + ECharts, all vendored: works offline)
     │  HTTP / SSE
     ▼
-FastAPI (uvicorn)  —  web views + REST API
-    │
-    ├─ Redis  →  arq worker  →  ingest + analysis
-    ├─ SQLite (metadata)  +  Parquet (samples & aggregates)
-    └─ LLM providers (OpenAI / Anthropic / Gemini) — optional
+reveal serve  (axum)  ── one process
+    ├─ ingest   streaming parse → mergeable rollups  (all cores)
+    ├─ engine   report.rvl bundle → analysis → chart payloads
+    ├─ SQLite   report list, jobs, settings
+    └─ LLM providers (OpenAI / Anthropic / Gemini), optional
 ```
 
-**One Docker container** runs Redis, the worker, and the web server via supervisord.
+Three crates: `reveal-engine` (parsers, rollups, analysis, charts), `reveal-app` (server and UI) and `reveal-cli` (the `reveal` binary).
 
 ---
 
-## Supported JMeter formats
+## Use it as a CI gate
 
-| Version | Format | Notes |
-|---------|--------|-------|
-| 2.x | CSV | Core columns: timeStamp, elapsed, label, responseCode… |
-| 3.x – 4.x | CSV | + sentBytes, Latency, Connect, failureMessage |
-| 5.x – 5.6 | CSV | Normalised column names (`latency` vs `Latency`) |
-| All | XML JTL | `httpSample` and `sample` elements |
+```bash
+reveal analyze results.jtl --p90-ms 800 --p99-ms 2500 --error-rate-pct 1 \
+       --fail-on-breach --junit slo.xml
+```
+
+Exit status `2` means an objective was breached; `1` is an error (bad input, unreadable file). `--junit` writes one test case for the whole run and one per label, so CI shows which transactions failed. `--json` prints the full analysis on stdout.
+
+Other commands: `reveal gen` (synthetic data in every format), `reveal chart` (chart payloads as JSON), `reveal migrate`.
+
+---
+
+## Supported formats
+
+| Tool | Input |
+|------|-------|
+| **JMeter** | CSV and XML JTL, 2.x to 5.6, any column order |
+| **k6** | `--out json` and `--out csv` |
+| **Locust** | per-request log ([`integrations/locust/reveal_locust.py`](integrations/locust/reveal_locust.py)) or `--csv` stats history |
+| **Gatling** | `simulation.log` |
+| **Anything else** | any CSV, with a column mapping in the upload form |
+
+`.gz` and `.zst` files are decoded while streaming. Charts that a source cannot support (for example per-request scatter for aggregated Locust data) are listed as unavailable with the reason. Details: [docs/FORMATS.md](docs/FORMATS.md).
 
 *Apache JMeter is a trademark of the Apache Software Foundation.*
 
@@ -235,14 +269,14 @@ FastAPI (uvicorn)  —  web views + REST API
 
 | File | Purpose |
 |------|---------|
-| [`VERSION`](VERSION) | Current semver — Docker tags & health check |
+| [`VERSION`](VERSION) | Current semver, used for Docker tags |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes |
-| Git tags | `v0.1.0`, `v0.1.1`, … → Hub tags |
+| Git tags | `v2.0.0`, … → GitHub release binaries and Hub tags |
 
 ```bash
-# Bump VERSION + CHANGELOG → commit → tag
-git tag v0.1.1 && git push origin main --tags
-# Actions builds aashu3201/reveal:0.1.1 + :latest
+# Bump VERSION, workspace version in Cargo.toml and CHANGELOG, commit, tag
+git tag v2.0.0 && git push origin main --tags
+# Actions publish release binaries and aashu3201/reveal:2.0.0 + :latest
 ```
 
 ---
@@ -250,11 +284,10 @@ git tag v0.1.1 && git push origin main --tags
 ## Tests
 
 ```bash
-pip install -e ".[test]"
-
-pytest -q                          # unit + integration
-pytest -m "not slow" -q            # skip kaleido PDF renders
-pytest tests/e2e/ -q               # app must be on localhost:8000
+cargo test --workspace            # unit, parser, engine, API and CLI tests
+cargo clippy --workspace --all-targets -- -D warnings
+scripts/smoke.sh                  # end-to-end against target/release/reveal
+scripts/bench.sh 2GB              # ingest and chart-build timings
 ```
 
 ---
@@ -263,10 +296,11 @@ pytest tests/e2e/ -q               # app must be on localhost:8000
 
 | Workflow | Trigger | Action |
 |----------|---------|--------|
-| **CI** | Push & PR | Ruff, mypy, pytest |
+| **rust** | Push & PR | fmt, clippy, tests (Linux and macOS), end-to-end smoke test |
+| **Release** | Tag `v*` | Binaries for Linux and macOS (x86_64, arm64) attached to a GitHub release |
 | **Docker Publish** | `main` or tag `v*` | Multi-arch image → Docker Hub + README sync |
 
-Secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN` — see [`docs/GITHUB_SECRETS.md`](docs/GITHUB_SECRETS.md).
+Secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`; see [`docs/GITHUB_SECRETS.md`](docs/GITHUB_SECRETS.md).
 
 ---
 

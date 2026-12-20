@@ -1,7 +1,6 @@
 //! Timestamp and scalar normalisation rules shared by every parser.
 //!
-//! The rules mirror the Python reference implementation
-//! (`perfsage/core/parsing/cleanup.py`): numeric values above 1e12 are epoch
+//! The rules match the 1.x releases: numeric values above 1e12 are epoch
 //! milliseconds, smaller numerics are epoch seconds, and a handful of
 //! datetime string layouts are interpreted as UTC. ISO-8601 with fractional
 //! seconds and numeric offsets is accepted as a superset (needed for k6).

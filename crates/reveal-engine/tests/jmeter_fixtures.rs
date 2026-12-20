@@ -1,6 +1,5 @@
-//! Parses the fixtures produced by the Python reference generator
-//! (`tests/fixtures/generate_jtl.py`) and checks them against the values that
-//! generator is known to emit: 100 rows, `elapsed = 100 + i % 900`,
+//! Parses the JMeter fixtures in `tests/fixtures` (one per JMeter release and layout) and checks
+//! them against the values they were generated with: 100 rows, `elapsed = 100 + i % 900`,
 //! labels `Transaction 1..5` and every fifth row failing.
 
 use reveal_engine::model::{RowSink, SampleRef};
