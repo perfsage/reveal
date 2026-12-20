@@ -18,7 +18,7 @@ fn exercise_every_chart(out: &IngestOutput) -> Vec<(String, Status)> {
     catalog(&out.report)
         .into_iter()
         .map(|entry| {
-            let chart = build(&out.report, &analysis, &entry.id, &ChartQuery::default())
+            let chart = build(&out.report, &analysis, entry.id, &ChartQuery::default())
                 .unwrap_or_else(|e| panic!("chart {} failed: {e}", entry.id));
             if chart.status == Status::Unavailable {
                 assert!(chart.note.is_some(), "{} is unavailable without a reason", entry.id);
@@ -135,7 +135,8 @@ fn gatling_simulation_log_reads_both_statuses() {
 
 #[test]
 fn locust_listener_writes_the_columns_the_parser_expects() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/locust/reveal_locust.py");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/locust/reveal_locust.py");
     let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     let header = LOCUST_REQUESTS.lines().next().unwrap();
     let start = src.find("COLUMNS = (").expect("COLUMNS tuple in listener");
