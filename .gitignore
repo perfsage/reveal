@@ -49,3 +49,8 @@ htmlcov/
 # Playwright
 playwright-report/
 test-results/
+
+# Rust
+/target/
+**/*.rs.bk
+!tests/fixtures/**

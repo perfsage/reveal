@@ -1,0 +1,9 @@
+[package]
+name = "reveal-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP server for PerfSage Reveal"
+
+[dependencies]
+reveal-engine = { path = "../reveal-engine" }

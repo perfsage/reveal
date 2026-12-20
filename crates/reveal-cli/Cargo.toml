@@ -1,0 +1,15 @@
+[package]
+name = "reveal-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PerfSage Reveal command line"
+
+[[bin]]
+name = "reveal"
+path = "src/main.rs"
+
+[dependencies]
+reveal-engine = { path = "../reveal-engine" }
+reveal-app = { path = "../reveal-app" }
+clap = { version = "4", features = ["derive"] }

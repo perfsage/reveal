@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/reveal-engine", "crates/reveal-app", "crates/reveal-cli"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.bench]
+inherits = "release"
