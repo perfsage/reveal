@@ -1,5 +1,6 @@
 //! Streaming rollup engine for PerfSage Reveal.
 
+pub mod analysis;
 pub mod bundle;
 pub mod gen;
 pub mod ingest;

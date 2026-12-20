@@ -17,12 +17,12 @@ use std::collections::HashMap;
 
 /// Ladder index of the global time series (5 s).
 pub const GLOBAL_WIDTH_IDX: u8 = 1;
-/// Ladder index of the per-label time series (30 s).
-pub const LABEL_WIDTH_IDX: u8 = 3;
+/// Ladder index of the per-label time series (5 s).
+pub const LABEL_WIDTH_IDX: u8 = 1;
 /// The global series coarsens once it holds more buckets than this.
 pub const MAX_GLOBAL_CELLS: usize = 20_000;
 /// Total per-label buckets (across labels) before all label series coarsen.
-pub const LABEL_CELL_BUDGET: usize = 150_000;
+pub const LABEL_CELL_BUDGET: usize = 60_000;
 /// Size of the uniform scatter reservoir.
 pub const SCATTER_SAMPLES: usize = 50_000;
 /// Slowest requests kept per label (feeds the outlier chart).

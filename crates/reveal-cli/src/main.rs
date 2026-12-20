@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use reveal_engine::analysis::{analyze, SloConfig};
 use reveal_engine::bundle;
 use reveal_engine::gen::{write_to, GenSpec, Limit};
 use reveal_engine::ingest::{ingest_path, ingest_reader, IngestOptions, Progress};
@@ -29,6 +30,21 @@ enum Command {
         /// Worker threads (default: all cores).
         #[arg(long)]
         threads: Option<usize>,
+        /// Print the full analysis as JSON on stdout.
+        #[arg(long)]
+        json: bool,
+        /// p90 objective in ms.
+        #[arg(long, default_value_t = 1000.0)]
+        p90_ms: f64,
+        /// p99 objective in ms.
+        #[arg(long, default_value_t = 3000.0)]
+        p99_ms: f64,
+        /// Error-rate objective in percent.
+        #[arg(long, default_value_t = 1.0)]
+        error_rate_pct: f64,
+        /// Apdex threshold T in seconds.
+        #[arg(long, default_value_t = 0.5)]
+        apdex_t: f64,
     },
     /// Generate synthetic load-test output (for demos, tests and benchmarks).
     Gen {
@@ -73,7 +89,7 @@ fn parse_size(s: &str) -> Result<u64, String> {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Analyze { input, out, format, threads } => {
+        Command::Analyze { input, out, format, threads, json, p90_ms, p99_ms, error_rate_pct, apdex_t } => {
             let forced = match format {
                 Some(f) => Some(FormatKind::parse(&f).ok_or_else(|| format!("unknown format {f:?}"))?),
                 None => None,
@@ -117,6 +133,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 size as f64 / 1e6,
                 out.display()
             );
+            if json {
+                let config = SloConfig { p90_ms, p99_ms, error_rate_pct, apdex_t };
+                let analysis = analyze(r, &config);
+                let text = serde_json::to_string_pretty(&analysis)
+                    .map_err(|e| format!("serialising analysis to JSON: {e}"))?;
+                println!("{text}");
+            }
             Ok(())
         }
         Command::Gen { format, rows, size, out, seed, labels, rps } => {

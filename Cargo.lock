@@ -326,6 +326,7 @@ dependencies = [
  "clap",
  "reveal-app",
  "reveal-engine",
+ "serde_json",
 ]
 
 [[package]]

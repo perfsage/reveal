@@ -148,6 +148,18 @@ impl Sketch {
         Some(a + (h - lo as f64) * (b - a))
     }
 
+    /// Approximate count of values `<= v` (exact up to the bucket containing `v`).
+    pub fn count_le(&self, v: f64) -> u64 {
+        if v < 0.0 {
+            return 0;
+        }
+        let Some(k) = bin_of(v.floor() as i64) else {
+            return u64::from(self.zero);
+        };
+        let upto = (k - self.off + 1).clamp(0, self.bins.len() as i32) as usize;
+        u64::from(self.zero) + self.bins[..upto].iter().map(|&c| u64::from(c)).sum::<u64>()
+    }
+
     /// Several quantiles in one pass over the bins (ascending `qs` not required).
     pub fn quantiles(&self, qs: &[f64]) -> Vec<Option<f64>> {
         qs.iter().map(|&q| self.quantile(q)).collect()
