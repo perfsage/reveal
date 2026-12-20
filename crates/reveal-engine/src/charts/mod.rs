@@ -36,6 +36,8 @@ pub const MAX_LABEL_SERIES: usize = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
     Nothing,
+    /// Individual requests (not available from pre-aggregated sources).
+    Requests,
     Bytes,
     Threads,
     Components,
@@ -75,7 +77,7 @@ pub const CHARTS: [ChartDef; 29] = [
         "fig-rt-scatter",
         "Response Time Scatter by Transaction",
         "response",
-        Nothing,
+        Requests,
         "A uniform sample of individual requests, coloured by transaction."
     ),
     def!(
@@ -123,7 +125,7 @@ pub const CHARTS: [ChartDef; 29] = [
         "Error rate and p99 against their objectives."
     ),
     def!("fig-sunburst", "Error Sunburst", "errors", Nothing, "Failures by response code and transaction."),
-    def!("fig-rt-status", "RT by Status", "errors", Nothing, "Sampled requests coloured by outcome."),
+    def!("fig-rt-status", "RT by Status", "errors", Requests, "Sampled requests coloured by outcome."),
     def!(
         "fig-histogram",
         "Latency Histogram",
@@ -150,7 +152,7 @@ pub const CHARTS: [ChartDef; 29] = [
         "fig-outlier-scatter",
         "Outlier Scatter (IQR)",
         "distribution",
-        Nothing,
+        Requests,
         "Samples beyond 1.5x IQR fences."
     ),
     def!("fig-variability", "Variability", "distribution", Nothing, "Coefficient of variation by label."),
@@ -637,6 +639,8 @@ fn missing(need: Need, r: &Report) -> Option<&'static str> {
     let t = &r.totals;
     match need {
         Need::Nothing => None,
+        Need::Requests => (!r.meta.format.per_request())
+            .then_some("the source is pre-aggregated and has no individual requests"),
         Need::Bytes => (t.n_bytes == 0 && t.n_sent == 0).then_some("the source has no byte counts"),
         Need::Threads => {
             (t.n_all == 0 && t.n_grp == 0).then_some("the source has no active thread / user counts")
