@@ -24,6 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.container == ''
       - run: cargo build --release --locked -p reveal-cli
+      - run: scripts/check-binary.sh
       - name: Package
         shell: bash
         run: |

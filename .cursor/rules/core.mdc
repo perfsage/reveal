@@ -43,3 +43,4 @@ alwaysApply: true
 - Launch material lives in `docs/launch/` (runbook, release notes, LinkedIn); the blog post lives in the site repo (`perfsage.github.io`, Field Notes #10, `draft: true` until release).
 - Only quote measured numbers; the 20 GB benchmark is synthetic (`reveal gen`) and must be labelled as such. Credit the ASF for the JMeter trademark.
 - README screenshots come from the running 2.0 UI (`docs/assets/readme/`); retake them when the UI changes.
+- Release binaries must not link OpenSSL (fernet uses `rustcrypto`, reqwest uses `rustls-tls`); `scripts/check-binary.sh` enforces it in `rust.yml` and `release.yml`. CI runners have Homebrew OpenSSL, so only a linkage check (not running the binary there) catches this.
