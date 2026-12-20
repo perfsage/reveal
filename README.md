@@ -1,57 +1,43 @@
 <div align="center">
 
-# ✨ PerfSage Reveal
+# PerfSage Reveal
 
-### *Uncover what your load test really means*
+### Uncover what your load test really means
 
-**Generating value in performance analysis** — upload JMeter results, get expert charts, SLO insights, AI narratives, and shareable HTML/PDF reports.
+**Your load tool reports data. Reveal explains what to do next.** JMeter, k6, Locust and Gatling results from files of 20 GB and more, 29 expert charts, SLO verdicts, tail-latency callouts and plain-English recommendations.
+
+<br />
 
 [![Docker Hub](https://img.shields.io/docker/v/aashu3201/reveal?label=Docker%20Hub&logo=docker&color=2496ED)](https://hub.docker.com/r/aashu3201/reveal)
-[![Version](https://img.shields.io/badge/version-0.1.1-D4A857)](VERSION)
-[![Python](https://img.shields.io/badge/python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![License](https://img.shields.io/badge/license-MIT-0B1F3A)](LICENSE)
+[![GitHub release](https://img.shields.io/github/v/release/perfsage/reveal?label=release&color=7c6af7)](https://github.com/perfsage/reveal/releases)
+[![Rust](https://img.shields.io/badge/rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0B1F3A)](LICENSE)
+[![Website](https://img.shields.io/badge/perfsage.com-reveal-00d4aa)](https://perfsage.com/reveal/)
 
-[🚀 Quick Start](#-installation) · [📊 Features](#-features) · [🐳 Docker Hub](https://hub.docker.com/r/aashu3201/reveal) · [📦 Releases](https://github.com/perfsage/reveal/releases)
+<br />
+
+[Try it in 60 seconds](#try-it-in-60-seconds) ·
+[Symptom → chart](#symptom--chart--kpi) ·
+[What you get](#what-you-get) ·
+[Formats](#supported-formats) ·
+[CI gate](#use-it-as-a-ci-gate) ·
+[Install](#installation) ·
+[Docs](https://perfsage.com/reveal/) ·
+[Playbook](https://perfsage.com/blog/perfsage-reveal-analysis-playbook-which-chart-when/)
+
+<br />
+
+<img src="docs/assets/readme/verdict.png" alt="PerfSage Reveal 2.0 — SLO verdict, KPI cards and time brush for a 400,000-sample JMeter run" width="860" />
+
+<sub>Synthetic 400,000-sample JMeter run generated with <code>reveal gen</code> — verdict, KPIs and findings on one screen.</sub>
 
 </div>
 
 ---
 
-## 🎯 Why PerfSage Reveal?
+## Try it in 60 seconds
 
-Load tests produce **millions of rows** — but stakeholders need **answers**, not spreadsheets.
-
-**Reveal** transforms raw JTL / CSV / XML into clarity:
-
-| | |
-|---|---|
-| 📈 **29 expert visualizations** | Scatter, heatmaps, CDF, APDEX, SLO gauges, correlation matrices |
-| 🧠 **Smart recommendations** | Tail-latency ratio, saturation knee, error spikes, SLO violations |
-| 🤖 **AI narrative** | Optional GPT-4, Claude, or Gemini insights on any report |
-| 📄 **One-click export** | Self-contained HTML or print-quality PDF with embedded charts |
-| 💾 **Persistent reports** | Survive restarts — SQLite + Parquet, paginated dashboard |
-
-> **Our mission:** Turn performance data into decisions — faster triage, clearer stories, zero toolchain friction.
-
----
-
-## ✨ Features
-
-- **📤 Upload or paste** — JMeter 2.x through 5.6 (CSV & XML JTL)
-- **📊 Interactive charts** — Plotly-powered, tabbed report UI
-- **🎯 SLO tracking** — Configurable thresholds, burn-rate timeline, compliance gauges
-- **🔬 Expert analysis** — Warmup detection, steady-state compare, outlier scatter
-- **🤖 Multi-provider AI** — Keys encrypted at rest (Fernet + `PERFSAGE_SECRET`)
-- **📑 Export** — Standalone HTML or PDF (29 chart images via kaleido + WeasyPrint)
-- **🐳 Single container** — Redis, background worker, and web server bundled
-
----
-
-## 🚀 Installation
-
-Choose the path that fits your workflow:
-
-### Option 1 — Docker Hub pull *(fastest)*
+One container, one process. No Redis, no workers.
 
 ```bash
 docker pull aashu3201/reveal:latest
@@ -64,171 +50,261 @@ docker run -d \
   aashu3201/reveal:latest
 ```
 
-Open **http://localhost:8000** 🎉
+Open **[http://localhost:8000](http://localhost:8000)** → drop a results file → get answers.
+
+> Prefer a single binary or compose? Jump to [Installation](#installation).
 
 ---
 
-### Option 2 — Docker Compose *(recommended for teams)*
+## Built for big files
+
+Reveal 2.0 is a Rust rewrite. A results file is streamed once, in parallel, into a few megabytes of mergeable statistics; every chart is then built from those statistics, never from the raw rows.
+
+| | |
+|---|---|
+| Largest file | **20 GB and more**, streamed and never held in memory (1.x topped out around 2 GB) |
+| Ingest speed | **700 to 910 MB/s** on an 8-core laptop |
+| A 20 GB file (153 million samples) | **22 s**, peak memory 870 MB |
+| Building all 29 charts | **under 100 ms even for that 20 GB file**, from the in-memory summary |
+| Browser payload per chart | under 400 KB, sampled and down-sampled to the screen width |
+
+Measured on an Apple M1 (8 cores, 16 GB) with `scripts/bench.sh`; run it yourself with `scripts/bench.sh 20GB`. Percentiles are exact per label and within 0.5 % for time buckets.
+
+---
+
+## Why Reveal?
+
+Load tests produce **millions of rows**. Stakeholders need a **release decision** — not another HTML dump of averages.
+
+| JMeter HTML report | PerfSage Reveal |
+|--------------------|-----------------|
+| Tables & graphs | **Symptom → chart → KPI** triage |
+| Averages look green | **p99 / tail ratio** called out |
+| You narrate the story | **Recommendations + optional AI** |
+| Hard to share cleanly | **One-click HTML / PDF** |
+
+**Mission:** make perf data impossible to ignore and easy to act on.
+
+---
+
+## Symptom → chart → KPI
+
+Stop guessing which tab to open first.
+
+| Symptom | Open first | KPI to decide |
+|---------|------------|---------------|
+| Users say it's slow, average looks OK | Response time scatter | **p99 ÷ median** (tail ratio) |
+| Need a release yes / no | SLO gauges + Apdex | SLO verdict, error % |
+| Error rate > 0 | Error sunburst | Errors by label + status |
+| Flaky / inconsistent | IQR outlier scatter | CV, outliers beyond IQR |
+| Capacity headroom? | RT vs throughput | req/s at knee, p90 at plateau |
+
+Full decision tree → [Field Notes #2 — The Reveal Playbook](https://perfsage.com/blog/perfsage-reveal-analysis-playbook-which-chart-when/)
+
+<p align="center">
+  <img src="docs/assets/readme/p99-zoom.png" alt="Percentile bands zoomed to the degradation window with a label filter applied" width="420" />
+  &nbsp;
+  <img src="docs/assets/readme/compare.png" alt="Run comparison: baseline against candidate with noise thresholds" width="420" />
+</p>
+<p align="center">
+  <img src="docs/assets/readme/small-multiples.png" alt="Per-endpoint latency small multiples showing the same saturation knee" width="560" />
+</p>
+
+---
+
+## What you get
+
+| | |
+|---|---|
+| **29 expert visualizations** | Scatter, heatmaps, CDF, APDEX, SLO gauges, correlation matrices, error sunburst |
+| **Smart recommendations** | Tail-latency ratio, saturation knee, error spikes, SLO violations |
+| **SLO tracking** | Configurable thresholds, burn-rate timeline, compliance gauges |
+| **Optional AI narrative** | GPT-4, Claude, or Gemini — keys encrypted at rest |
+| **Shareable exports** | Self-contained HTML (works offline) or print-quality PDF with vector charts |
+| **Persistent reports** | Survive restarts: SQLite plus a compact `report.rvl` bundle per run |
+| **Compare runs** | Baseline vs candidate: regressions in latency, errors and throughput, per label |
+| **Zoom anywhere** | Global time brush and label filter; every chart reloads for the selection |
+| **One process** | A single static binary, or one Docker image; no Redis, no queue |
+
+---
+
+## Installation
+
+### Option 1: Docker Hub *(fastest)*
+
+See [Try it in 60 seconds](#try-it-in-60-seconds) above.
+
+Image: [`aashu3201/reveal`](https://hub.docker.com/r/aashu3201/reveal) · tags: `latest`, semver (`2.0.0`), `sha-…` · `linux/amd64` and `linux/arm64`
+
+### Option 2: Docker Compose *(teams / durable config)*
 
 ```bash
 git clone https://github.com/perfsage/reveal.git
 cd reveal
 
 cp .env.example .env
-# ✏️ Edit .env — set PERFSAGE_SECRET to a random 32+ character string
+# Set PERFSAGE_SECRET to a random 32+ character string
 
 docker compose up -d
 ```
 
-Open **http://localhost:8000** · View logs with `docker compose logs -f`
+Open **http://localhost:8000** · logs: `docker compose logs -f`
 
----
+### Option 3: Single binary
 
-### Option 3 — Build from source
-
-```bash
-git clone https://github.com/perfsage/reveal.git
-cd reveal
-
-docker compose build
-docker compose up -d
-```
-
-Every push to `main` triggers a CI build → [Docker Hub](https://hub.docker.com/r/aashu3201/reveal).
-
----
-
-### Option 4 — Local Python development
+Download `reveal-<version>-<platform>.tar.gz` from [Releases](https://github.com/perfsage/reveal/releases) (Linux and macOS, x86_64 and arm64), then:
 
 ```bash
-git clone https://github.com/perfsage/reveal.git
-cd reveal
-
-python -m venv .venv && source .venv/bin/activate
-pip install -e ".[test]"
-
-# Redis (required for background jobs)
-docker run -d -p 6379:6379 redis:7-alpine
-
-export PERFSAGE_SECRET="your-32-char-secret-here"
-export REDIS_URL="redis://localhost:6379"
-
-# Terminal 1 — web server
-uvicorn perfsage.main:app --reload
-
-# Terminal 2 — background worker
-arq perfsage.core.jobs.queue.WorkerSettings
+PERFSAGE_SECRET="$(openssl rand -hex 24)" ./reveal serve
 ```
 
-Open **http://localhost:8000**
+PDF export needs Chrome or Chromium on the machine (found automatically, or set `CHROME_BIN`). Everything else is built in.
+
+### Option 4: Build from source
+
+```bash
+git clone https://github.com/perfsage/reveal.git && cd reveal
+cargo build --release -p reveal-cli      # needs a stable Rust toolchain
+PERFSAGE_SECRET="$(openssl rand -hex 24)" target/release/reveal serve
+```
+
+### Upgrading from 1.x
+
+```bash
+reveal migrate --data-dir ./data         # converts existing reports in place, once
+```
+
+Reports keep their names, SLO overrides and AI insights. See the [CHANGELOG](CHANGELOG.md) for the three numbers that are computed differently in 2.0.
 
 ---
 
-## 📖 Usage
+## Usage
 
 ```
-1. Upload  →  Drop a .jtl / .csv / .xml file (or paste content)
-2. Wait    →  Background worker ingests → Parquet → analysis
-3. Explore →  29 charts, KPIs, recommendations, optional AI insights
-4. Export  →  Download HTML or PDF from the report page
-5. Manage  →  All Reports → paginated list, flush old analyses
+1. Upload   →  Drop a results file (any size), or paste a snippet
+2. Analyse  →  Streamed once; live progress, cancel any time
+3. Explore  →  Verdict, KPIs, 29 charts; brush a time range, filter labels
+4. Compare  →  Pick two runs and see what regressed
+5. Export   →  HTML or PDF from the report page
 ```
 
-**AI setup:** Settings → pick provider → enter API key → **Generate AI Insights** on any report.
+**AI (optional):** Settings → provider + API key → **Generate AI Insights** on any report.
 
 ---
 
-## ⚙️ Configuration
+## Configuration
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PERFSAGE_SECRET` | *(required)* | Encrypts AI API keys — **must** be set |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | Bundled inside Docker image |
 | `DATABASE_URL` | `sqlite:///./data/perfsage.db` | Report metadata |
-| `DATA_DIR` | `data` | Parquet, exports, uploads — **mount a volume here** |
-| `MAX_UPLOAD_BYTES` | `2147483648` (2 GB) | Max upload size |
+| `DATA_DIR` | `data` | Report bundles and exports: **mount a volume** |
+| `MAX_UPLOAD_BYTES` | `68719476736` (64 GiB) | Max upload size; files are streamed, not buffered |
+| `HOST` / `PORT` | `0.0.0.0` / `8000` | Bind address |
+| `CHROME_BIN` | auto-detected | Chrome or Chromium for PDF export |
 | `DEBUG` | `false` | Verbose logging |
 
 ---
 
-## 🏗 Architecture
+## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│  Browser  (HTMX + Plotly.js)                            │
-└──────────────────────────┬──────────────────────────────┘
-                           │ HTTP / SSE
-┌──────────────────────────▼──────────────────────────────┐
-│  FastAPI (uvicorn)  —  web views + REST API             │
-├─────────────────────────────────────────────────────────┤
-│  Redis  →  arq worker  →  ingest + analysis             │
-│  SQLite (metadata)  +  Parquet (samples & aggregates)   │
-│  LLM providers (OpenAI / Anthropic / Gemini) — optional │
-└─────────────────────────────────────────────────────────┘
+Browser  (HTMX + ECharts, all vendored: works offline)
+    │  HTTP / SSE
+    ▼
+reveal serve  (axum)  ── one process
+    ├─ ingest   streaming parse → mergeable rollups  (all cores)
+    ├─ engine   report.rvl bundle → analysis → chart payloads
+    ├─ SQLite   report list, jobs, settings
+    └─ LLM providers (OpenAI / Anthropic / Gemini), optional
 ```
 
-**One Docker container** runs Redis, worker, and web via supervisord.
+Three crates: `reveal-engine` (parsers, rollups, analysis, charts), `reveal-app` (server and UI) and `reveal-cli` (the `reveal` binary).
 
 ---
 
-## 📋 Supported JMeter formats
+## Use it as a CI gate
 
-| Version | Format | Notes |
-|---------|--------|-------|
-| 2.x | CSV | Core columns: timeStamp, elapsed, label, responseCode… |
-| 3.x – 4.x | CSV | + sentBytes, Latency, Connect, failureMessage |
-| 5.x – 5.6 | CSV | Normalised column names (`latency` vs `Latency`) |
-| All | XML JTL | `httpSample` and `sample` elements |
+```bash
+reveal analyze results.jtl --p90-ms 800 --p99-ms 2500 --error-rate-pct 1 \
+       --fail-on-breach --junit slo.xml
+```
+
+Exit status `2` means an objective was breached; `1` is an error (bad input, unreadable file). `--junit` writes one test case for the whole run and one per label, so CI shows which transactions failed. `--json` prints the full analysis on stdout.
+
+Other commands: `reveal gen` (synthetic data in every format), `reveal chart` (chart payloads as JSON), `reveal migrate`.
 
 ---
 
-## 🏷 Versioning
+## Supported formats
 
-Versions are tracked in-repo:
+| Tool | Input |
+|------|-------|
+| **JMeter** | CSV and XML JTL, 2.x to 5.6, any column order |
+| **k6** | `--out json` and `--out csv` |
+| **Locust** | per-request log ([`integrations/locust/reveal_locust.py`](integrations/locust/reveal_locust.py)) or `--csv` stats history |
+| **Gatling** | `simulation.log` |
+| **Anything else** | any CSV, with a column mapping in the upload form |
+
+`.gz` and `.zst` files are decoded while streaming. Charts that a source cannot support (for example per-request scatter for aggregated Locust data) are listed as unavailable with the reason. Details: [docs/FORMATS.md](docs/FORMATS.md).
+
+*Apache JMeter is a trademark of the Apache Software Foundation.*
+
+---
+
+## Field Notes & related tools
+
+| Resource | Why open it |
+|----------|-------------|
+| [Reveal product page](https://perfsage.com/reveal/) | Positioning, FAQ, quick start |
+| [Launch story](https://perfsage.com/blog/introducing-perfsage-reveal-jmeter-analysis/) | Why Reveal exists |
+| [The Reveal Playbook](https://perfsage.com/blog/perfsage-reveal-analysis-playbook-which-chart-when/) | Which chart when |
+| [The P99 Trap](https://perfsage.com/blog/the-p99-trap-why-your-load-test-passed-production-failed/) | Why averages lie |
+| [SLO Reporter](https://github.com/perfsage/perfsage-slo-reporter) | CI gate inside JMeter |
+| [SignalPilot](https://perfsage.com/signalpilot/) | Post-deploy K8s RCA (companion) |
+
+---
+
+## Versioning & releases
 
 | File | Purpose |
 |------|---------|
-| [`VERSION`](VERSION) | Current semver — used by Docker tags & health check |
+| [`VERSION`](VERSION) | Current semver, used for Docker tags |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes |
-| Git tags | `v0.1.0`, `v0.1.1`, … — trigger semver Docker Hub tags |
-
-**Release flow:**
+| Git tags | `v2.0.0`, … → GitHub release binaries and Hub tags |
 
 ```bash
-# 1. Bump VERSION + CHANGELOG.md
-# 2. Commit and tag
-git tag v0.1.1 && git push origin main --tags
-# 3. GitHub Actions builds & pushes aashu3201/reveal:0.1.1 + :latest
+# Bump VERSION, workspace version in Cargo.toml and CHANGELOG, commit, tag
+git tag v2.0.0 && git push origin main --tags
+# Actions publish release binaries and aashu3201/reveal:2.0.0 + :latest
 ```
 
 ---
 
-## 🧪 Tests
+## Tests
 
 ```bash
-pip install -e ".[test]"
-
-pytest -q                          # unit + integration
-pytest -m "not slow" -q            # skip kaleido PDF renders
-pytest tests/e2e/ -q               # requires app at localhost:8000
+cargo test --workspace            # unit, parser, engine, API and CLI tests
+cargo clippy --workspace --all-targets -- -D warnings
+scripts/smoke.sh                  # end-to-end against target/release/reveal
+scripts/bench.sh 2GB              # ingest and chart-build timings
 ```
 
 ---
 
-## 🤝 CI / CD
+## CI / CD
 
 | Workflow | Trigger | Action |
 |----------|---------|--------|
-| **CI** | Push & PR | Ruff, mypy, pytest |
-| **Docker Publish** | Push to `main` or tag `v*` | Build multi-arch image → Docker Hub + sync README |
+| **rust** | Push & PR | fmt, clippy, tests (Linux and macOS), end-to-end smoke test |
+| **Release** | Tag `v*` | Binaries for Linux and macOS (x86_64, arm64) attached to a GitHub release |
+| **Docker Publish** | `main` or tag `v*` | Multi-arch image → Docker Hub + README sync |
 
-**Required GitHub secrets:** `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`
-
-See [`docs/GITHUB_SECRETS.md`](docs/GITHUB_SECRETS.md) for setup.
+Secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`; see [`docs/GITHUB_SECRETS.md`](docs/GITHUB_SECRETS.md).
 
 ---
 
-## 📄 License
+## License
 
 MIT — see [LICENSE](LICENSE).
 
@@ -236,8 +312,21 @@ MIT — see [LICENSE](LICENSE).
 
 <div align="center">
 
-**Built by [PerfSage](https://github.com/perfsage)** · *Generating value in performance analysis* ✨
+**Stop staring at green averages. Start deciding.**
 
-[Docker Hub](https://hub.docker.com/r/aashu3201/reveal) · [GitHub](https://github.com/perfsage/reveal) · [Report an issue](https://github.com/perfsage/reveal/issues)
+```bash
+docker pull aashu3201/reveal:latest
+```
+
+<br />
+
+Built by [**PerfSage**](https://perfsage.com) — *Make Systems Blazing Fast*
+
+[Website](https://perfsage.com/reveal/) ·
+[Docker Hub](https://hub.docker.com/r/aashu3201/reveal) ·
+[Issues](https://github.com/perfsage/reveal/issues) ·
+[hello@perfsage.com](mailto:hello@perfsage.com)
+
+<sub>JMeter is a trademark of the Apache Software Foundation.</sub>
 
 </div>

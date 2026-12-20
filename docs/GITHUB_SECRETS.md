@@ -13,8 +13,8 @@ Add these under **Settings → Secrets and variables → Actions** in [perfsage/
 
 | Event | CI | Docker Publish |
 |-------|-----|----------------|
-| Push to `main` | Ruff, mypy, pytest | Builds multi-arch image → `aashu3201/reveal:latest`, `:0.1.1`, `:sha-…` |
-| Tag `v*` | Same | Also pushes semver tag (e.g. `:0.1.1`) |
+| Push to `main` | fmt, clippy, tests, smoke | Builds multi-arch image → `aashu3201/reveal:latest`, `:2.0.0`, `:sha-…` |
+| Tag `v*` | Same, plus **Release** (binaries on the GitHub release) | Also pushes the semver tag (e.g. `:2.0.0`) |
 | Pull request | CI only | — |
 
 Docker Hub README is synced from [`docs/DOCKERHUB.md`](DOCKERHUB.md) on every publish.
@@ -22,5 +22,6 @@ Docker Hub README is synced from [`docs/DOCKERHUB.md`](DOCKERHUB.md) on every pu
 ## Release checklist
 
 1. Update [`VERSION`](../VERSION) and [`CHANGELOG.md`](../CHANGELOG.md)
-2. Commit: `git commit -m "release: v0.1.1"`
-3. Tag: `git tag v0.1.1 && git push origin main --tags`
+2. Keep `version` in the workspace `Cargo.toml` equal to `VERSION`
+3. Commit: `git commit -m "release: v2.0.0"`
+4. Tag: `git tag v2.0.0 && git push origin main --tags`

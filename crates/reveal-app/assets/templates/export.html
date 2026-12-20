@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ report.name }} · PerfSage Reveal report</title>
+<style>
+@page { size: 1100px 1560px; margin: 0; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f6f1e7; color: #0b1f3a; font: 14px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.wrap { width: 1100px; max-width: 100%; margin: 0 auto; padding: 0 30px 0; }
+.hero { background: #0b1f3a; color: #f6f1e7; padding: 28px 30px; margin: 0 -30px 24px; display: flex; align-items: center; gap: 16px; }
+.hero img { width: 44px; height: 44px; border-radius: 8px; background: #fff; padding: 3px; }
+.hero h1 { margin: 0; font-size: 24px; color: #d4a857; }
+.hero p { margin: 2px 0 0; opacity: .85; font-size: 13px; }
+.verdict { display: flex; gap: 16px; align-items: center; background: #fff; border-left: 6px solid #94a3b8; border-radius: 8px; padding: 14px 18px; margin-bottom: 16px; break-inside: avoid; }
+.verdict.pass { border-color: #2f855a; } .verdict.warn { border-color: #d69e2e; } .verdict.fail { border-color: #e53e3e; }
+.pill { font-weight: 800; font-size: 20px; padding: 6px 16px; border-radius: 6px; background: #edf2f7; }
+.pass .pill { background: #c6f6d5; color: #22543d; } .warn .pill { background: #fefcbf; color: #744210; } .fail .pill { background: #fed7d7; color: #742a2a; }
+.verdict p { margin: 2px 0 0; color: #475569; font-size: 13px; }
+.kpis { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; margin-bottom: 20px; }
+.kpi { background: #fff; border: 1px solid #e4ddcc; border-radius: 8px; padding: 10px 12px; break-inside: avoid; }
+.kpi span { display: block; font-size: 11px; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
+.kpi b { font-size: 20px; } .kpi small { color: #64748b; font-size: 12px; margin-left: 3px; font-weight: 400; }
+.kpi.bad b { color: #c53030; } .kpi.ok b { color: #2f855a; }
+h2 { font-size: 17px; margin: 28px 0 10px; border-bottom: 2px solid #d4a857; padding-bottom: 4px; }
+.card { background: #fff; border: 1px solid #e4ddcc; border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; break-inside: avoid; }
+.card h3 { margin: 0; font-size: 14px; } .card .blurb { margin: 0 0 6px; color: #64748b; font-size: 12px; }
+.chart { width: 100%; }
+.note { color: #64748b; font-size: 12px; margin: 4px 0 0; }
+.rec { padding: 7px 12px; margin-bottom: 6px; border-radius: 4px; font-size: 13px; break-inside: avoid; }
+.rec b { text-transform: uppercase; font-size: 11px; margin-right: 8px; }
+.rec-critical { background: #fed7d7; color: #742a2a; border-left: 4px solid #e53e3e; }
+.rec-warning { background: #fefcbf; color: #744210; border-left: 4px solid #d69e2e; }
+.rec-info { background: #ebf8ff; color: #2a4365; border-left: 4px solid #3182ce; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th { background: #0b1f3a; color: #f6f1e7; text-align: left; padding: 6px 8px; }
+td { padding: 5px 8px; border-bottom: 1px solid #e2e8f0; }
+td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+tr { break-inside: avoid; }
+.bad-cell { color: #c53030; font-weight: 600; }
+.muted { color: #64748b; }
+.export-footer { background: #0b1f3a; color: #f6f1e7; text-align: center; padding: 20px; margin: 28px -30px 0; font-size: 13px; }
+.export-footer a { color: #d4a857; text-decoration: none; font-weight: 600; }
+.export-footer img { height: 24px; vertical-align: middle; margin-right: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <img src="{{ logo }}" alt="">
+    <div>
+      <h1>{{ report.name }}</h1>
+      <p>{{ report.format_display }} · {{ analysis.overall.rows|thousands }} samples · {{ analysis.overall.duration_s|duration_h }} · source {{ report.source_filename }} · generated {{ generated_at }}</p>
+    </div>
+  </header>
+
+  <section class="verdict {{ analysis.verdict }}">
+    <div class="pill">{{ analysis.verdict|upper }}</div>
+    <div>
+      <strong>{% if analysis.verdict == "pass" %}All service-level objectives met{% elif analysis.verdict == "warn" %}Objectives met, with warnings{% else %}Service-level objectives breached{% endif %}</strong>
+      <p>Targets: p90 ≤ {{ analysis.config.p90_ms|round(0)|int|thousands }} ms · p99 ≤ {{ analysis.config.p99_ms|round(0)|int|thousands }} ms · errors ≤ {{ analysis.config.error_rate_pct }}% · Apdex T = {{ analysis.config.apdex_t }} s</p>
+    </div>
+  </section>
+
+  <div class="kpis">
+    <div class="kpi"><span>p50</span><b>{{ analysis.overall.p50|round(0)|int|thousands }}</b><small>ms</small></div>
+    <div class="kpi {{ 'bad' if analysis.overall.p90 > analysis.config.p90_ms else 'ok' }}"><span>p90</span><b>{{ analysis.overall.p90|round(0)|int|thousands }}</b><small>ms</small></div>
+    <div class="kpi {{ 'bad' if analysis.overall.p99 > analysis.config.p99_ms else 'ok' }}"><span>p99</span><b>{{ analysis.overall.p99|round(0)|int|thousands }}</b><small>ms</small></div>
+    <div class="kpi {{ 'bad' if analysis.overall.error_rate_pct > analysis.config.error_rate_pct else 'ok' }}"><span>Error rate</span><b>{{ analysis.overall.error_rate_pct|round(2) }}</b><small>%</small></div>
+    <div class="kpi"><span>Throughput</span><b>{{ analysis.overall.throughput_rps|round(1) }}</b><small>req/s</small></div>
+    <div class="kpi"><span>Apdex</span><b>{% if apdex is none %}–{% else %}{{ apdex|round(2) }}{% endif %}</b></div>
+    <div class="kpi"><span>Samples</span><b>{{ analysis.overall.rows|thousands }}</b></div>
+  </div>
+
+  <h2>Findings</h2>
+  {% if recommendations %}
+    {% for r in recommendations[:15] %}<div class="rec rec-{{ r.severity }}"><b>{{ r.severity }}</b>{{ r.message }}</div>{% endfor %}
+    {% if recommendations|length > 15 %}<p class="muted">and {{ recommendations|length - 15 }} more findings in the interactive report.</p>{% endif %}
+  {% else %}
+    <p class="muted">No findings: nothing stood out.</p>
+  {% endif %}
+
+  <h2>SLO compliance by label</h2>
+  <div class="card" style="break-inside: auto">
+    <table>
+      <thead><tr><th>Label</th><th class="n">Samples</th><th class="n">p90 (ms)</th><th class="n">p99 (ms)</th><th class="n">Errors %</th><th class="n">Apdex</th><th>SLO</th></tr></thead>
+      <tbody>
+      {% for s in analysis.slo %}
+        <tr>
+          <td>{{ s.label }}</td><td class="n">{{ s.samples|thousands }}</td>
+          <td class="n {{ '' if s.p90_compliant else 'bad-cell' }}">{{ s.p90_ms|round(0)|int|thousands }}</td>
+          <td class="n {{ '' if s.p99_compliant else 'bad-cell' }}">{{ s.p99_ms|round(0)|int|thousands }}</td>
+          <td class="n {{ '' if s.error_rate_compliant else 'bad-cell' }}">{{ s.error_rate_pct|round(2) }}</td>
+          <td class="n">{{ s.apdex_score|round(2) }}</td>
+          <td>{{ 'met' if s.overall_compliant else 'breached' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% for section in sections %}
+    <h2>{{ section.title }}</h2>
+    {% for c in section.charts %}
+      <div class="card">
+        <h3>{{ c.title }}</h3>
+        <p class="blurb">{{ c.blurb }}</p>
+        {% if c.kind == "table" and c.table %}
+          <table>
+            <thead><tr>{% for col in c.table.columns %}<th class="{{ 'n' if loop.index0 in c.table.numeric else '' }}">{{ col }}</th>{% endfor %}</tr></thead>
+            <tbody>{% for row in c.table.rows %}<tr>{% for cell in row %}<td class="{{ 'n' if loop.index0 in c.table.numeric else '' }}">{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+          </table>
+        {% else %}
+          <div class="chart" id="chart-{{ c.id }}" style="height: {{ c.height }}px"></div>
+        {% endif %}
+        {% if c.note %}<p class="note">{{ c.note }}</p>{% endif %}
+      </div>
+    {% endfor %}
+  {% endfor %}
+
+  {% if unavailable %}
+    <h2>Not available for this source</h2>
+    <div class="card">
+      <ul>{% for u in unavailable %}<li><b>{{ u.title }}</b>: <span class="muted">{{ u.reason }}</span></li>{% endfor %}</ul>
+    </div>
+  {% endif %}
+
+  <div class="export-footer">Powered by <img src="{{ logo }}" alt=""><a href="https://perfsage.com">PerfSage Reveal</a> {{ version }} &mdash; {{ generated_at }}</div>
+</div>
+
+<script type="application/json" id="chart-data">{{ chart_data|tojson }}</script>
+<script>{{ echarts_js|safe }}</script>
+<script>{{ style_js|safe }}</script>
+<script>
+(function () {
+  var items = JSON.parse(document.getElementById("chart-data").textContent);
+  items.forEach(function (item) {
+    var el = document.getElementById("chart-" + item.id);
+    if (!el) return;
+    var chart = echarts.init(el, null, { renderer: "svg", width: el.clientWidth || 1000, height: parseInt(el.style.height, 10) || 380 });
+    chart.setOption(RVStyle.styleOption(item.option, false), true);
+  });
+})();
+</script>
+</body>
+</html>

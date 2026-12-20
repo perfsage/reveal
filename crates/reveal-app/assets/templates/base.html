@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}PerfSage Reveal{% endblock %}</title>
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("rv-theme"); } catch (e) {}
+      if (!t) t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+  <link rel="icon" href="/static/perfsage-logo.png">
+  <link rel="stylesheet" href="/static/app.css?v={{ version }}">
+  <script src="/static/vendor/htmx.min.js?v=1.9.12" defer></script>
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <div id="htmx-top-bar"></div>
+  <header class="navbar">
+    <a href="/" class="brand">
+      <img src="/static/perfsage-logo.png" class="logo" alt="" width="32" height="32">
+      <span>PerfSage <b>Reveal</b></span>
+    </a>
+    <nav class="nav-links" aria-label="Main">
+      <a href="/"{% if active == "dashboard" %} class="active" aria-current="page"{% endif %}>Dashboard</a>
+      <a href="/reports"{% if active == "reports" %} class="active" aria-current="page"{% endif %}>Reports</a>
+      <a href="/compare"{% if active == "compare" %} class="active" aria-current="page"{% endif %}>Compare</a>
+      <a href="/settings"{% if active == "settings" %} class="active" aria-current="page"{% endif %}>Settings</a>
+    </nav>
+    <span class="nav-spacer"></span>
+    <button type="button" class="icon-btn" id="theme-toggle" title="Toggle dark mode" aria-label="Toggle dark mode">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.8.88-3.4 2.26-4.4A9.2 9.2 0 0 0 12 3Z"/></svg>
+    </button>
+  </header>
+  <main class="main-content">
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="site-footer">
+    <span>PerfSage Reveal {{ version }}</span>
+    <span>&middot; <a href="https://perfsage.com" target="_blank" rel="noopener">PerfSage</a></span>
+    <span>&middot; <a href="https://topmate.io/abajpai/" target="_blank" rel="noopener">Need perf testing help?</a></span>
+  </footer>
+  <div id="toast-root" aria-live="polite"></div>
+  <script src="/static/app.js?v={{ version }}" defer></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

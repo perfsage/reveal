@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · PerfSage Reveal{% endblock %}
+{% block content %}
+<div class="card empty-state">
+  <h1>{{ title }}</h1>
+  <p class="muted">{{ message }}</p>
+  <p><a href="/" class="btn btn-primary">Back to dashboard</a> <a href="/reports" class="btn btn-outline">All reports</a></p>
+</div>
+{% endblock %}

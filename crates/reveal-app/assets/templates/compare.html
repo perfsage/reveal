@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Compare runs · PerfSage Reveal{% endblock %}
+{% block head %}<script src="/static/vendor/echarts.min.js?v=5.5.1" defer></script>{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Compare runs</h1><p class="muted">Baseline against candidate. Latency changes under 10% or 5&nbsp;ms, and error-rate changes under 0.5 points, are treated as noise.</p></div></div>
+<section class="card">
+  {% if reports | length < 2 %}
+  <div class="empty-state"><p class="lead">You need at least two ready reports to compare.</p><a href="/" class="btn btn-primary">Analyse a file</a></div>
+  {% else %}
+  <form id="compare-form" class="compare-form">
+    <label>Baseline (A)
+      <select id="cmp-a" name="a">{% for r in reports %}<option value="{{ r.id }}"{% if r.id == a %} selected{% endif %}>{{ r.name }} · {{ r.created_at | datetime_h }}</option>{% endfor %}</select>
+    </label>
+    <button type="button" class="icon-btn" id="cmp-swap" title="Swap A and B" aria-label="Swap A and B">⇄</button>
+    <label>Candidate (B)
+      <select id="cmp-b" name="b">{% for r in reports %}<option value="{{ r.id }}"{% if r.id == b %} selected{% elif not b and loop.index == 2 %} selected{% endif %}>{{ r.name }} · {{ r.created_at | datetime_h }}</option>{% endfor %}</select>
+    </label>
+    <button type="submit" class="btn btn-primary">Compare</button>
+  </form>
+  {% endif %}
+</section>
+<div id="compare-result" aria-live="polite"></div>
+{% endblock %}
+{% block scripts %}<script src="/static/compare.js?v={{ version }}" defer></script>{% endblock %}

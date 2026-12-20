@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest, container: "rust:1-bookworm" }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, container: "rust:1-bookworm" }
+          - { name: macos-aarch64, runner: macos-latest }
+          - { name: macos-x86_64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.container == ''
+      - run: cargo build --release --locked -p reveal-cli
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          dir="reveal-${version}-${{ matrix.name }}"
+          mkdir "$dir"
+          cp target/release/reveal README.md LICENSE CHANGELOG.md "$dir/"
+          cp -r integrations "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+          if command -v sha256sum >/dev/null; then sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"; else shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.name }}
+          path: reveal-*.tar.gz*
+
+  release:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

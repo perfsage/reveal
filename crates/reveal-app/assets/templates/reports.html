@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Reports · PerfSage Reveal{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Reports</h1>
+    <p class="muted">{{ counts.ready | default(0) }} ready{% if counts.processing %} · {{ counts.processing }} processing{% endif %}{% if counts.failed %} · {{ counts.failed }} failed{% endif %}</p>
+  </div>
+  <div class="page-actions">
+    <button type="button" class="btn btn-outline" id="compare-selected" disabled>Compare selected</button>
+    <button type="button" class="btn btn-outline danger" id="flush-reports">Flush old…</button>
+    <a href="/" class="btn btn-primary">+ New analysis</a>
+  </div>
+</div>
+<form class="card filter-bar" method="get" action="/reports"
+      hx-get="/reports" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true" hx-trigger="submit, input changed delay:250ms from:#report-search, change from:#report-status">
+  <input type="search" id="report-search" name="q" value="{{ q }}" placeholder="Search by name or file…" aria-label="Search reports">
+  <select name="status" id="report-status" aria-label="Filter by status">
+    <option value="">All statuses</option>
+    {% for s in ["ready", "processing", "pending", "failed"] %}<option value="{{ s }}"{% if status == s %} selected{% endif %}>{{ s | capitalize }}</option>{% endfor %}
+  </select>
+  <input type="hidden" name="sort" value="{{ sort }}"><input type="hidden" name="order" value="{{ order }}">
+  <button class="btn btn-outline" type="submit">Search</button>
+</form>
+<div class="card">
+  {% include "partials/reports_table.html" %}
+</div>
+{% endblock %}

@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Settings · PerfSage Reveal{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Settings</h1><p class="muted">Defaults apply to every report unless it has its own SLO override.</p></div></div>
+
+<section class="card">
+  <h2>SLO defaults</h2>
+  <form hx-post="/api/settings/slo" hx-target="#slo-result" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
+    <div class="form-grid four">
+      <label>p90 threshold (ms)<input type="number" min="1" step="any" name="p90_ms" value="{{ slo.p90_ms }}"></label>
+      <label>p99 threshold (ms)<input type="number" min="1" step="any" name="p99_ms" value="{{ slo.p99_ms }}"></label>
+      <label>Max error rate (%)<input type="number" min="0" max="100" step="any" name="error_rate_pct" value="{{ slo.error_rate_pct }}"></label>
+      <label>Apdex T (seconds)<input type="number" min="0.001" step="any" name="apdex_t" value="{{ slo.apdex_t }}"></label>
+    </div>
+    <button class="btn btn-primary" type="submit">Save SLO defaults</button>
+  </form>
+  <div id="slo-result" class="form-result"></div>
+</section>
+
+<section class="card">
+  <h2>AI analysis</h2>
+  <p class="muted">Add a provider key to generate a written assessment of any report. Keys are encrypted at rest; only aggregated statistics are ever sent, never raw rows.</p>
+  <form hx-post="/api/settings/ai-key" hx-target="#key-result" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
+    <div class="form-grid">
+      <label>Provider
+        <select name="provider">{% for p in providers %}<option value="{{ p.id }}">{{ p.label }}{% if p.configured %} ✓{% endif %}</option>{% endfor %}</select>
+      </label>
+      <label>API key<input type="password" name="api_key" placeholder="sk-…" autocomplete="off" class="mono"></label>
+    </div>
+    <button class="btn btn-primary" type="submit">Save key</button>
+  </form>
+  <div id="key-result" class="form-result"></div>
+  <p class="small">{% for p in providers %}{% if p.configured %}<span class="chip chip-ok">✓ {{ p.label }}</span> {% endif %}{% endfor %}</p>
+</section>
+
+<section class="card">
+  <h2>About this server</h2>
+  <dl class="kv">
+    <dt>Version</dt><dd>{{ version }}</dd>
+    <dt>Data directory</dt><dd class="mono">{{ data_dir }}</dd>
+    <dt>Max upload</dt><dd>{{ max_upload_bytes | bytes_h }}</dd>
+  </dl>
+</section>
+{% endblock %}

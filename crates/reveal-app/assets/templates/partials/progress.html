@@ -1,0 +1,12 @@
+<div class="card job-progress" data-job-progress data-job-id="{{ job_id }}" data-report-id="{{ report_id }}">
+  <div class="job-progress-head">
+    <strong data-job-phase>Queued…</strong>
+    <span class="muted" data-job-pct>0%</span>
+  </div>
+  <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="progress-fill" data-job-fill style="width:0%"></div></div>
+  <p class="muted small" data-job-msg></p>
+  <div class="job-progress-actions">
+    <button type="button" class="btn btn-outline btn-sm" data-job-cancel>Cancel</button>
+  </div>
+  <div class="alert alert-error" data-job-error hidden></div>
+</div>

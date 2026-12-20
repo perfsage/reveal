@@ -1,78 +1,42 @@
-# ─── builder ──────────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS builder
+# syntax=docker/dockerfile:1
 
-WORKDIR /build
+# ─── build from source ────────────────────────────────────────────────────────
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rustfmt.toml ./
+COPY crates crates
+RUN cargo build --release --locked -p reveal-cli && strip target/release/reveal
 
+# ─── runtime base: Chromium is only used for PDF export ───────────────────────
+FROM debian:bookworm-slim AS runtime-base
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc libpango-1.0-0 libpangoft2-1.0-0 libffi-dev \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY pyproject.toml README.md VERSION ./
-COPY perfsage/ perfsage/
-
-RUN pip install --upgrade pip && \
-    pip install --prefix=/install .
-
-# ─── runtime ──────────────────────────────────────────────────────────────────
-FROM python:3.12-slim AS runtime
-
-# WeasyPrint needs pango + fontconfig for PDF rendering; kaleido bundles its own chromium.
-# libgdk-pixbuf2.0-0 was replaced by libgdk-pixbuf-xlib-2.0-0 in Debian bookworm+
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpango-1.0-0 \
-    libpangocairo-1.0-0 \
-    libpangoft2-1.0-0 \
-    libgdk-pixbuf-xlib-2.0-0 \
-    libffi8 \
-    fontconfig \
-    libglib2.0-0 \
-    libnss3 \
-    libgbm1 \
-    libxss1 \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxrandr2 \
-    libdrm2 \
-    libxkbcommon0 \
-    libcups2 \
-    chromium \
-    redis-server \
-    supervisor \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN useradd --uid 1000 --create-home perfsage && \
-    mkdir -p /app/data/redis /var/log/supervisor && \
-    chown -R perfsage:perfsage /app
-
+        chromium fonts-liberation ca-certificates tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --create-home reveal \
+    && mkdir -p /app/data && chown -R reveal:reveal /app
 WORKDIR /app
-
-COPY --from=builder /install /usr/local
-COPY perfsage/ perfsage/
-COPY VERSION /app/VERSION
-COPY docker/supervisord.conf /etc/supervisor/conf.d/perfsage.conf
-
-ARG PERFSAGE_VERSION=0.1.0
+ENV CHROME_BIN=/usr/bin/chromium \
+    DATA_DIR=/app/data \
+    DATABASE_URL=/app/data/perfsage.db \
+    HOST=0.0.0.0 \
+    PORT=8000
+ARG PERFSAGE_VERSION=2.0.0
 LABEL org.opencontainers.image.title="PerfSage Reveal" \
-      org.opencontainers.image.description="AI-powered JMeter performance report analysis — uncover what your load test really means" \
+      org.opencontainers.image.description="Load-test analysis for JMeter, k6, Locust and Gatling results, streamed from files of 20 GB and more" \
       org.opencontainers.image.source="https://github.com/perfsage/reveal" \
       org.opencontainers.image.version="${PERFSAGE_VERSION}" \
       org.opencontainers.image.vendor="PerfSage"
-
-ENV REDIS_URL=redis://127.0.0.1:6379
-ENV BROWSER_PATH=/usr/bin/chromium
-ENV CHROME_PATH=/usr/bin/chromium
-
-# Warm kaleido/choreographer as the runtime user (best-effort; may skip on emulated builds).
-USER perfsage
-RUN python -c "import plotly.graph_objects as go; go.Figure(data=[go.Scatter(x=[1], y=[1])]).write_image('/tmp/kaleido-warmup.png')" \
-    || echo "kaleido warmup skipped during build"
-USER root
-
 EXPOSE 8000
-
 VOLUME ["/app/data"]
+USER reveal
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/reveal"]
+CMD ["serve"]
 
-CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/perfsage.conf"]
+# ─── default image: binary built above ────────────────────────────────────────
+FROM runtime-base AS runtime
+COPY --from=build /src/target/release/reveal /usr/local/bin/reveal
+
+# ─── CI image: binary prebuilt per architecture (dist/<amd64|arm64>/reveal) ───
+FROM runtime-base AS runtime-prebuilt
+ARG TARGETARCH
+COPY dist/${TARGETARCH}/reveal /usr/local/bin/reveal

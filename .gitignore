@@ -1,51 +1,26 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-build/
-dist/
-*.egg-info/
-.eggs/
-
-# Virtual environments
-.venv/
-venv/
-env/
+# Rust
+/target/
+**/*.rs.bk
 
 # Environment
 .env
 !.env.example
 
-# Data (runtime)
+# Runtime data
 data/*
 !data/.gitkeep
-*.parquet
+*.rvl
 *.jtl
+!crates/reveal-engine/tests/fixtures/*.jtl
 
-# IDE
+# Editors / OS
 .idea/
 .vscode/
 *.swp
-*.swo
 .DS_Store
 
-# Tests
-.coverage
-.pytest_cache/
-htmlcov/
-.hypothesis/
-
-# mypy
-.mypy_cache/
-
-# ruff
-.ruff_cache/
-
-# Docker
+# Tooling output
 *.log
-
-# Playwright
+.playwright-mcp/
 playwright-report/
 test-results/
