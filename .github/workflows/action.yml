@@ -1,0 +1,202 @@
+name: action
+
+# Runs the composite action in this repository against a locally built and packaged binary,
+# served over HTTP the way GitHub Releases serves it.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release --locked -p reveal-cli
+      - name: Package
+        run: |
+          version="$(cat VERSION)"
+          echo "REVEAL_VERSION=$version" >>"$GITHUB_ENV"
+          scripts/package.sh "$version" "" "$RUNNER_TEMP/site/ok"
+          mkdir "$RUNNER_TEMP/site/tampered"
+          for f in "$RUNNER_TEMP"/site/ok/reveal-*; do
+            case "$f" in *.sha256) ;; *) cp "$f" "$RUNNER_TEMP/site/tampered/" ;; esac
+          done
+          for f in "$RUNNER_TEMP"/site/ok/*.sha256; do
+            sed 's/^[0-9a-f]\{8\}/00000000/' "$f" >"$RUNNER_TEMP/site/tampered/$(basename "$f")"
+          done
+      # Background processes must outlive their step; Start-Process detaches them on Windows.
+      - name: Serve the archives
+        if: runner.os != 'Windows'
+        run: nohup python -m http.server 18799 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" >"$RUNNER_TEMP/http.log" 2>&1 &
+      - name: Serve the archives (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Start-Process -NoNewWindow -FilePath python -ArgumentList "-m","http.server","18799","--bind","127.0.0.1","--directory","$env:RUNNER_TEMP\site"
+      - name: Wait for the archive server
+        run: |
+          for _ in $(seq 1 100); do curl -fs http://127.0.0.1:18799/ok/ >/dev/null && break; sleep 0.2; done
+          curl -fs http://127.0.0.1:18799/ok/ >/dev/null
+      - name: Test inputs
+        run: |
+          target/release/reveal gen --rows 20000 --seed 7 -o "$RUNNER_TEMP/run.jtl"
+          cat >"$RUNNER_TEMP/pass.yaml" <<'EOF'
+          version: 0.1
+          project: action-test
+          scenarios:
+            - name: smoke
+          slos:
+            - name: errors
+              label: "*"
+              metric: error_rate_pct
+              threshold: 50
+              comparison: lte
+            - name: p95
+              label: "*"
+              metric: p95
+              threshold: 600000
+              comparison: lte
+              percentile_method: nearest-rank
+          EOF
+          sed 's/threshold: 600000/threshold: 1/' "$RUNNER_TEMP/pass.yaml" >"$RUNNER_TEMP/strict.yaml"
+
+      - name: Passing run
+        id: pass
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          config: ${{ runner.temp }}/pass.yaml
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: http://127.0.0.1:18799/ok
+          comment: "false"
+      - name: Check the passing run
+        env:
+          VERDICT: ${{ steps.pass.outputs.verdict }}
+          CODE: ${{ steps.pass.outputs.exit-code }}
+          SUMMARY: ${{ steps.pass.outputs.summary }}
+          JUNIT: ${{ steps.pass.outputs.junit }}
+          VERSION: ${{ steps.pass.outputs.version }}
+        run: |
+          [ "$VERDICT" = passed ] || { echo "verdict $VERDICT, expected passed"; exit 1; }
+          [ "$CODE" = 0 ] || { echo "exit code $CODE, expected 0"; exit 1; }
+          [ "$VERSION" = "$REVEAL_VERSION" ] || { echo "ran $VERSION, expected $REVEAL_VERSION"; exit 1; }
+          grep -qF "All 2 SLOs met" "$SUMMARY"
+          grep -qF 'tests="2" failures="0"' "$JUNIT"
+
+      - name: Breaching run
+        id: breach
+        continue-on-error: true
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          config: ${{ runner.temp }}/strict.yaml
+          baseline: ${{ steps.pass.outputs.bundle }}
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: http://127.0.0.1:18799/ok
+          comment: "false"
+      - name: Check the breach failed the step
+        env:
+          OUTCOME: ${{ steps.breach.outcome }}
+          VERDICT: ${{ steps.breach.outputs.verdict }}
+          CODE: ${{ steps.breach.outputs.exit-code }}
+          SUMMARY: ${{ steps.breach.outputs.summary }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "outcome $OUTCOME, expected failure"; exit 1; }
+          [ "$VERDICT" = breached ] || { echo "verdict $VERDICT, expected breached"; exit 1; }
+          [ "$CODE" = 2 ] || { echo "exit code $CODE, expected 2"; exit 1; }
+          grep -qF "SLO breached (1 of 2)" "$SUMMARY"
+          grep -qF "Baseline:" "$SUMMARY"
+
+      - name: Tampered checksum
+        id: tampered
+        continue-on-error: true
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: http://127.0.0.1:18799/tampered
+          comment: "false"
+      - name: Check the tampered archive was refused
+        env:
+          OUTCOME: ${{ steps.tampered.outcome }}
+          VERDICT: ${{ steps.tampered.outputs.verdict }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "outcome $OUTCOME, expected failure"; exit 1; }
+          [ -z "$VERDICT" ] || { echo "the tampered binary ran (verdict $VERDICT)"; exit 1; }
+
+      - name: Create a Reveal token
+        env:
+          PERFSAGE_SECRET: action-test-secret-0123456789abcdef
+          DATA_DIR: ${{ runner.temp }}/hub
+          DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
+        run: |
+          mkdir -p "$DATA_DIR"
+          token="$(target/release/reveal token create --name ci --scope ingest)"
+          echo "::add-mask::$token"
+          echo "HUB_TOKEN=$token" >>"$GITHUB_ENV"
+      - name: Start a Reveal server
+        if: runner.os != 'Windows'
+        env:
+          PERFSAGE_SECRET: action-test-secret-0123456789abcdef
+          DATA_DIR: ${{ runner.temp }}/hub
+          DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
+        run: nohup target/release/reveal serve --host 127.0.0.1 --port 18800 >"$RUNNER_TEMP/hub.log" 2>&1 &
+      - name: Start a Reveal server (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PERFSAGE_SECRET: action-test-secret-0123456789abcdef
+          DATA_DIR: ${{ runner.temp }}/hub
+          DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
+        run: Start-Process -NoNewWindow -FilePath target\release\reveal.exe -ArgumentList "serve","--host","127.0.0.1","--port","18800" -RedirectStandardError "$env:RUNNER_TEMP\hub.log"
+      - name: Wait for the Reveal server
+        run: |
+          for _ in $(seq 1 150); do curl -fs http://127.0.0.1:18800/healthz >/dev/null && break; sleep 0.2; done
+          curl -fs http://127.0.0.1:18800/healthz
+      - name: Upload run 1
+        id: up1
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          config: ${{ runner.temp }}/pass.yaml
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: http://127.0.0.1:18799/ok
+          reveal-url: http://127.0.0.1:18800
+          reveal-token: ${{ env.HUB_TOKEN }}
+          comment: "false"
+      - name: Upload run 2
+        id: up2
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          config: ${{ runner.temp }}/pass.yaml
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: http://127.0.0.1:18799/ok
+          reveal-url: http://127.0.0.1:18800
+          reveal-token: ${{ env.HUB_TOKEN }}
+          comment: "false"
+      - name: Check the hub picked run 1 as the baseline of run 2
+        env:
+          URL1: ${{ steps.up1.outputs.report-url }}
+          URL2: ${{ steps.up2.outputs.report-url }}
+          JSON: ${{ steps.up2.outputs.json }}
+        run: |
+          id1="${URL1##*/}"
+          [ -n "$id1" ] && [ -n "$URL2" ] || { echo "missing report URLs: '$URL1' '$URL2'"; exit 1; }
+          got="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["upload"]["baseline"]["id"])' "$JSON")"
+          [ "$got" = "$id1" ] || { echo "baseline $got, expected $id1"; exit 1; }
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/hub.log" "$RUNNER_TEMP/http.log" || true

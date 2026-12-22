@@ -1,0 +1,86 @@
+# PerfSage Reveal for GitLab CI: SLO gate, baseline comparison and a merge-request note.
+#
+#   include:
+#     - remote: https://raw.githubusercontent.com/perfsage/reveal/v2.1.0/integrations/gitlab/reveal.gitlab-ci.yml
+#
+#   performance:
+#     extends: .perfsage-reveal
+#     needs: [load-test]
+#     variables:
+#       REVEAL_RESULTS: results/run.jtl
+#
+# The job downloads the Reveal release for the runner, checks its sha256, runs
+# `reveal analyze` with ./perfsage.yaml (or REVEAL_CONFIG), and fails with exit code 2 when an
+# SLO is breached (3 on a regression with REVEAL_FAIL_ON_REGRESSION). Artifacts: reveal/summary.md,
+# reveal/analysis.json, reveal/report.rvl, JUnit (one test per SLO) and a dotenv report with
+# REVEAL_VERDICT, REVEAL_EXIT_CODE and REVEAL_REPORT_URL for later jobs.
+#
+# Secrets go in masked CI/CD variables: REVEAL_TOKEN (ingest token for REVEAL_URL) and
+# REVEAL_GITLAB_TOKEN (project access token with the api scope, for the merge-request note).
+
+.perfsage-reveal:
+  image: debian:bookworm-slim
+  variables:
+    REVEAL_VERSION: "2.1.0"
+    REVEAL_RESULTS: ""
+    REVEAL_CONFIG: ""
+    REVEAL_BASELINE: ""
+    REVEAL_URL: ""
+    REVEAL_UPLOAD: "false"
+    REVEAL_FAIL_ON_BREACH: "true"
+    REVEAL_FAIL_ON_REGRESSION: "false"
+    REVEAL_MR_COMMENT: "true"
+    REVEAL_ARGS: ""
+    REVEAL_REPOSITORY: perfsage/reveal
+    REVEAL_DOWNLOAD_URL: ""
+  before_script:
+    - |
+      missing=""
+      for tool in curl jq tar bash; do command -v "$tool" >/dev/null || missing="$missing $tool"; done
+      if [ -n "$missing" ]; then
+        if command -v apt-get >/dev/null; then
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl jq tar bash >/dev/null
+        else
+          echo "PerfSage Reveal: the job image lacks$missing; use an image with curl, jq, tar and bash" >&2
+          exit 1
+        fi
+      fi
+  script:
+    - |
+      set -eu
+      case "$(uname -s)/$(uname -m)" in
+        Linux/x86_64) platform=linux-x86_64 ;;
+        Linux/aarch64 | Linux/arm64) platform=linux-aarch64 ;;
+        Darwin/arm64) platform=macos-aarch64 ;;
+        Darwin/x86_64) platform=macos-x86_64 ;;
+        *) echo "PerfSage Reveal: no release for $(uname -s)/$(uname -m)" >&2; exit 1 ;;
+      esac
+      version="${REVEAL_VERSION#v}"
+      name="reveal-$version-$platform"
+      base="${REVEAL_DOWNLOAD_URL:-https://github.com/$REVEAL_REPOSITORY/releases/download/v$version}"
+      base="${base%/}"
+      work="$(mktemp -d)"
+      for file in "$name.tar.gz" "$name.tar.gz.sha256"; do
+        curl -fsSL --retry 3 -o "$work/$file" "$base/$file" || { echo "PerfSage Reveal: could not download $base/$file" >&2; exit 1; }
+      done
+      expected="$(awk '{print $1; exit}' "$work/$name.tar.gz.sha256")"
+      if command -v sha256sum >/dev/null; then
+        actual="$(sha256sum "$work/$name.tar.gz" | awk '{print $1}')"
+      else
+        actual="$(shasum -a 256 "$work/$name.tar.gz" | awk '{print $1}')"
+      fi
+      if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+        echo "PerfSage Reveal: checksum mismatch for $base/$name.tar.gz: expected ${expected:-nothing}, got $actual; refusing to run it" >&2
+        exit 1
+      fi
+      tar -xzf "$work/$name.tar.gz" -C "$work"
+      echo "installed $("$work/$name/reveal" --version) ($platform, sha256 $actual)"
+      REVEAL_BIN="$work/$name/reveal" bash "$work/$name/integrations/gitlab/run.sh"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - reveal/
+    reports:
+      junit: reveal/junit.xml
+      dotenv: reveal/reveal.env
