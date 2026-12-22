@@ -10,6 +10,8 @@ pub enum Tool {
     Locust,
     Gatling,
     Generic,
+    /// A `perfsage.ingest/0` producer (Reveal Listener, `reveal-locust`, custom exporters).
+    Perfsage,
 }
 
 impl Tool {
@@ -20,6 +22,7 @@ impl Tool {
             Tool::Locust => "locust",
             Tool::Gatling => "gatling",
             Tool::Generic => "generic",
+            Tool::Perfsage => "perfsage",
         }
     }
 
@@ -30,6 +33,7 @@ impl Tool {
             Tool::Locust => "Locust",
             Tool::Gatling => "Gatling",
             Tool::Generic => "Generic CSV",
+            Tool::Perfsage => "PerfSage ingest",
         }
     }
 
@@ -40,6 +44,7 @@ impl Tool {
             "locust" => Some(Tool::Locust),
             "gatling" => Some(Tool::Gatling),
             "generic" => Some(Tool::Generic),
+            "perfsage" => Some(Tool::Perfsage),
             _ => None,
         }
     }
@@ -56,6 +61,8 @@ pub enum FormatKind {
     LocustStatsHistory,
     GatlingLog,
     GenericCsv,
+    /// `perfsage.ingest/0` NDJSON records (new variants go last: bundles store the index).
+    PerfsageIngest,
 }
 
 impl FormatKind {
@@ -66,6 +73,7 @@ impl FormatKind {
             FormatKind::LocustRequests | FormatKind::LocustStatsHistory => Tool::Locust,
             FormatKind::GatlingLog => Tool::Gatling,
             FormatKind::GenericCsv => Tool::Generic,
+            FormatKind::PerfsageIngest => Tool::Perfsage,
         }
     }
 
@@ -79,6 +87,7 @@ impl FormatKind {
             FormatKind::LocustStatsHistory => "locust-stats-history",
             FormatKind::GatlingLog => "gatling-log",
             FormatKind::GenericCsv => "generic-csv",
+            FormatKind::PerfsageIngest => "perfsage-ingest",
         }
     }
 
@@ -92,6 +101,7 @@ impl FormatKind {
             FormatKind::LocustStatsHistory => "Locust stats history (aggregated)",
             FormatKind::GatlingLog => "Gatling simulation.log",
             FormatKind::GenericCsv => "Generic CSV",
+            FormatKind::PerfsageIngest => "PerfSage ingest records (NDJSON)",
         }
     }
 
@@ -105,6 +115,7 @@ impl FormatKind {
             FormatKind::LocustStatsHistory,
             FormatKind::GatlingLog,
             FormatKind::GenericCsv,
+            FormatKind::PerfsageIngest,
         ]
         .into_iter()
         .find(|f| f.as_str() == s)

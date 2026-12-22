@@ -27,7 +27,7 @@ struct Templates;
 #[folder = "assets/static/"]
 struct Static;
 
-const FORMATS: [FormatKind; 8] = [
+const FORMATS: [FormatKind; 9] = [
     FormatKind::JmeterCsv,
     FormatKind::JmeterXml,
     FormatKind::K6Json,
@@ -36,6 +36,7 @@ const FORMATS: [FormatKind; 8] = [
     FormatKind::LocustStatsHistory,
     FormatKind::GatlingLog,
     FormatKind::GenericCsv,
+    FormatKind::PerfsageIngest,
 ];
 
 fn thousands(v: i64) -> String {

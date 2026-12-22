@@ -261,6 +261,7 @@ pub fn header(spec: &GenSpec) -> Vec<u8> {
         FormatKind::LocustStatsHistory => b"Timestamp,User Count,Type,Name,Requests/s,Failures/s,50%,66%,75%,80%,90%,95%,98%,99%,99.9%,99.99%,100%,Total Request Count,Total Failure Count,Total Median Response Time,Total Average Response Time,Total Min Response Time,Total Max Response Time,Total Average Content Size\n".to_vec(),
         FormatKind::GatlingLog => format!("RUN\tloadtest\tloadtest\t{}\t \t3.9.5\n", spec.base_ts_ms).into_bytes(),
         FormatKind::GenericCsv => b"time,endpoint,duration_ms,ok,status,size\n".to_vec(),
+        FormatKind::PerfsageIngest => b"{\"schema\":\"perfsage.ingest/0\"}\n".to_vec(),
     }
 }
 
@@ -450,6 +451,29 @@ fn write_row(spec: &GenSpec, i: u64, out: &mut Vec<u8>) {
             out.push(b',');
             push_i(out, r.bytes);
             out.push(b'\n');
+        }
+        FormatKind::PerfsageIngest => {
+            out.extend_from_slice(b"{\"t\":");
+            push_i(out, r.ts_ms);
+            out.extend_from_slice(b",\"e\":");
+            push_i(out, r.elapsed);
+            out.extend_from_slice(b",\"l\":\"");
+            push_xml_attr_json(out, &r.label);
+            out.extend_from_slice(if r.ok { b"\",\"s\":true,\"c\":\"" } else { b"\",\"s\":false,\"c\":\"" });
+            push_xml_attr_json(out, r.code);
+            out.extend_from_slice(b"\",\"b\":");
+            push_i(out, r.bytes);
+            out.extend_from_slice(b",\"sb\":");
+            push_i(out, r.sent);
+            out.extend_from_slice(b",\"u\":");
+            push_i(out, r.threads);
+            out.extend_from_slice(b",\"tid\":\"vu-");
+            push_i(out, i64::from(r.thread_no));
+            out.extend_from_slice(b"\",\"lat\":");
+            push_i(out, r.latency);
+            out.extend_from_slice(b",\"con\":");
+            push_i(out, r.connect);
+            out.extend_from_slice(b"}\n");
         }
         FormatKind::LocustStatsHistory => {}
     }
@@ -643,6 +667,7 @@ mod tests {
             FormatKind::LocustStatsHistory,
             FormatKind::GatlingLog,
             FormatKind::GenericCsv,
+            FormatKind::PerfsageIngest,
         ] {
             let data = gen(kind, 3_000);
             let d = detect(&data[..data.len().min(65_536)], None, None).unwrap();

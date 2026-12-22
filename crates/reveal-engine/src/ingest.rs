@@ -440,6 +440,7 @@ mod tests {
             (FormatKind::LocustRequests, 20_000),
             (FormatKind::GatlingLog, 20_000),
             (FormatKind::GenericCsv, 20_000),
+            (FormatKind::PerfsageIngest, 20_000),
         ] {
             let opts = IngestOptions { block_bytes: 256 * 1024, threads: 3, ..Default::default() };
             let out = run(gen_bytes(kind, rows), opts).unwrap_or_else(|e| panic!("{kind:?}: {e}"));

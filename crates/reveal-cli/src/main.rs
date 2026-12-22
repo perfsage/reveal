@@ -318,7 +318,7 @@ fn run(cli: Cli) -> Result<Outcome, String> {
         Command::Gen { format, rows, size, out, seed, labels, rps } => {
             let kind = FormatKind::parse(&format).ok_or_else(|| {
                 format!(
-                    "unknown format {format:?}; expected one of jmeter-csv, jmeter-xml, k6-json, k6-csv, locust-requests, locust-stats-history, gatling-log, generic-csv"
+                    "unknown format {format:?}; expected one of jmeter-csv, jmeter-xml, k6-json, k6-csv, locust-requests, locust-stats-history, gatling-log, generic-csv, perfsage-ingest"
                 )
             })?;
             let limit = match (rows, size) {
