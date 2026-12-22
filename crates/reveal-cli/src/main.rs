@@ -1,5 +1,6 @@
 mod gate;
 mod run_args;
+mod token;
 
 use clap::{Parser, Subcommand};
 use reveal_engine::analysis::{analyze, Analysis, SloConfig};
@@ -32,6 +33,11 @@ enum Command {
         /// Port (overrides PORT).
         #[arg(long)]
         port: Option<u16>,
+    },
+    /// Manage API tokens (stored in the server's database).
+    Token {
+        #[command(subcommand)]
+        command: token::TokenCommand,
     },
     /// Import 1.x reports (samples.parquet) into the 2.0 bundle format.
     Migrate {
@@ -169,6 +175,7 @@ fn run(cli: Cli) -> Result<Outcome, String> {
             }
             reveal_app::app::serve_blocking(settings).map(|()| Outcome::Done)
         }
+        Command::Token { command } => command.run().map(|()| Outcome::Done),
         Command::Migrate { data_dir, database } => {
             let data_dir = data_dir
                 .or_else(|| std::env::var_os("DATA_DIR").map(PathBuf::from))

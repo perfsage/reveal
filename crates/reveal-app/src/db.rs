@@ -215,7 +215,7 @@ pub struct ListQuery {
     pub limit: i64,
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
 
@@ -242,7 +242,7 @@ const REPORT_COLS: &str = "id, name, source_filename, status, created_at, size_b
     engine_version, project, scenario, run_id, release_version, git_sha, environment, testbed_fingerprint, ci_provider, \
     ci_build_url, branch, tags, run_context_json, field_sources";
 
-const SCHEMA: [&str; 4] = [
+const SCHEMA: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS report (
         id VARCHAR NOT NULL, name VARCHAR NOT NULL, source_filename VARCHAR NOT NULL,
         status VARCHAR(10) NOT NULL, created_at DATETIME NOT NULL, size_bytes INTEGER NOT NULL,
@@ -260,6 +260,9 @@ const SCHEMA: [&str; 4] = [
         id VARCHAR NOT NULL, report_id VARCHAR NOT NULL, kind VARCHAR NOT NULL, severity VARCHAR(8) NOT NULL,
         message VARCHAR NOT NULL, data_json VARCHAR, PRIMARY KEY (id),
         FOREIGN KEY(report_id) REFERENCES report (id))",
+    "CREATE TABLE IF NOT EXISTS api_token (
+        id VARCHAR NOT NULL, name VARCHAR NOT NULL, scope VARCHAR NOT NULL, secret_hash VARCHAR NOT NULL,
+        created_at DATETIME NOT NULL, revoked_at DATETIME, PRIMARY KEY (id))",
 ];
 
 /// Columns added since 1.x, all nullable.

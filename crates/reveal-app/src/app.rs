@@ -4,6 +4,7 @@ use crate::config::Settings;
 use crate::db::Db;
 use crate::jobs::recover_interrupted;
 use crate::state::AppState;
+use crate::tokens::{self, Scope, TokenRow};
 use crate::{api, upload, web};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -117,4 +118,38 @@ pub fn migrate_blocking(
     db_path: &std::path::Path,
 ) -> Result<crate::migrate::Summary, String> {
     runtime()?.block_on(crate::migrate::run(data_dir, db_path, &|m| eprintln!("{m}")))
+}
+
+async fn open_db(path: &std::path::Path) -> Result<Db, String> {
+    Db::open(path).await.map_err(|e| format!("opening database {}: {e}", path.display()))
+}
+
+/// Blocking entry point for `reveal token create`; returns the token, shown only once.
+pub fn create_token_blocking(db_path: &std::path::Path, name: &str, scope: Scope) -> Result<String, String> {
+    runtime()?.block_on(async {
+        let db = open_db(db_path).await?;
+        let (_, token) =
+            tokens::create(&db, name, scope).await.map_err(|e| format!("creating token {name:?}: {e}"))?;
+        Ok(token)
+    })
+}
+
+/// Blocking entry point for `reveal token list`.
+pub fn list_tokens_blocking(db_path: &std::path::Path) -> Result<Vec<TokenRow>, String> {
+    runtime()?.block_on(async {
+        let db = open_db(db_path).await?;
+        tokens::list(&db).await.map_err(|e| format!("listing tokens in {}: {e}", db_path.display()))
+    })
+}
+
+/// Blocking entry point for `reveal token revoke`.
+pub fn revoke_token_blocking(db_path: &std::path::Path, id: &str) -> Result<(), String> {
+    runtime()?.block_on(async {
+        let db = open_db(db_path).await?;
+        match tokens::revoke(&db, id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("no active token with id {id:?} in {}", db_path.display())),
+            Err(e) => Err(format!("revoking token {id:?}: {e}")),
+        }
+    })
 }
