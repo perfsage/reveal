@@ -47,7 +47,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random_hex<const N: usize>() -> AppResult<String> {
+pub(crate) fn random_hex<const N: usize>() -> AppResult<String> {
     let mut buf = [0u8; N];
     getrandom::getrandom(&mut buf)
         .map_err(|e| AppError::Internal(format!("reading {N} random bytes for a token: {e}")))?;

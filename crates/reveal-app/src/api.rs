@@ -41,6 +41,7 @@ pub fn router() -> Router<AppState> {
         .route("/reports/{id}/charts/{chart}", get(chart))
         .route("/compare", get(compare))
         .merge(crate::export::router())
+        .merge(crate::shares::api_router())
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/events", get(job_events))
         .route("/jobs/{id}/cancel", post(cancel_job))

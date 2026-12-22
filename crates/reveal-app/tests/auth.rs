@@ -572,3 +572,148 @@ async fn forwarded_entries_may_carry_a_port() {
     assert_eq!(all.4, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!((all.5, all.6), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
 }
+
+impl Harness {
+    /// A ready report uploaded with an ingest token.
+    async fn ready_report(&self, name: &str) -> String {
+        use reveal_engine::gen::{write_to, GenSpec, Limit};
+        use reveal_engine::model::FormatKind;
+        let mut csv = Vec::new();
+        write_to(&GenSpec::new(FormatKind::JmeterCsv, 2_000), &mut csv, Limit::Rows(2_000)).unwrap();
+        let body = serde_urlencoded::to_string([
+            ("content", String::from_utf8(csv).unwrap()),
+            ("name", name.into()),
+        ])
+        .unwrap();
+        let ingest = self.token(Scope::Ingest).await;
+        let up =
+            self.send(Method::POST, "/api/uploads/paste", &[("authorization", &ingest), FORM], &body).await;
+        assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text);
+        let ids: serde_json::Value = serde_json::from_str(&up.text).unwrap();
+        let read = self.token(Scope::Read).await;
+        for _ in 0..400 {
+            let job = self
+                .get(&format!("/api/jobs/{}", ids["job_id"].as_str().unwrap()), &[("authorization", &read)])
+                .await;
+            if job.text.contains("\"status\":\"done\"") {
+                return ids["report_id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("report {name} did not become ready");
+    }
+}
+
+fn json_of(r: &Resp) -> serde_json::Value {
+    serde_json::from_str(&r.text).unwrap_or_else(|e| panic!("not JSON ({e}): {}", r.text))
+}
+
+const JSON: (&str, &str) = ("content-type", "application/json");
+
+#[tokio::test]
+async fn share_links_open_one_report_read_only_until_they_expire_or_are_revoked() {
+    let h = harness(|s| s.host = "0.0.0.0".into()).await;
+    let id = h.ready_report("Shared run").await;
+    let (read, write, admin) =
+        (h.token(Scope::Read).await, h.token(Scope::Write).await, h.token(Scope::Admin).await);
+    let shares = format!("/api/reports/{id}/shares");
+
+    assert_eq!(h.send(Method::POST, &shares, &[JSON], "{}").await.status, StatusCode::UNAUTHORIZED);
+    let denied = h.send(Method::POST, &shares, &[("authorization", &read), JSON], "{}").await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text);
+    for bad in [r#"{"expires_in_hours": 0}"#, r#"{"expires_in_hours": 2161}"#, r#"{"expires_in_hours": "x"}"#]
+    {
+        let r = h.send(Method::POST, &shares, &[("authorization", &write), JSON], bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text);
+        assert!(r.text.contains("expires_in_hours"), "{}", r.text);
+    }
+    let created = h.send(Method::POST, &shares, &[("authorization", &write), JSON], "{}").await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+    let link = json_of(&created);
+    let token = link["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("rvs_"), "{link}");
+    assert_eq!(link["path"], format!("/s/{token}"));
+    assert_eq!(link["url"], format!("http://localhost:8000/s/{token}"));
+    assert_eq!(link["expires_in_hours"], 168);
+    assert_eq!(link["status"], "active");
+
+    // Anyone with the link sees the report, with headers that keep it out of caches,
+    // referrers, search engines and frames.
+    let view = h.get(&format!("/s/{token}"), &[]).await;
+    assert_eq!(view.status, StatusCode::OK, "{}", view.text);
+    assert!(view.text.contains("Shared run") && view.text.contains("fig-rt-time"));
+    assert_eq!(view.header("cache-control"), "no-store");
+    assert_eq!(view.header("referrer-policy"), "no-referrer");
+    assert_eq!(view.header("x-robots-tag"), "noindex, nofollow");
+    assert!(view.header("content-security-policy").contains("frame-ancestors 'none'"));
+    assert!(view.header("content-type").starts_with("text/html"));
+
+    // The link is not a credential for anything else.
+    let bearer = format!("Bearer {token}");
+    assert_eq!(
+        h.get(&format!("/api/reports/{id}"), &[("authorization", &bearer)]).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(h.get(&format!("/s/{token}x"), &[]).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(h.get("/s/rvs_nope_nope", &[]).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(h.get("/s/anything", &[]).await.status, StatusCode::NOT_FOUND);
+
+    // Listing needs read and shows no secrets.
+    let list = h.get(&shares, &[("authorization", &read)]).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.text);
+    assert!(!list.text.contains(&token) && !list.text.contains("secret"), "{}", list.text);
+    let items = json_of(&list)["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1);
+    let share_id = items[0]["id"].as_str().unwrap().to_string();
+
+    let revoke = format!("{shares}/{share_id}");
+    assert_eq!(
+        h.send(Method::DELETE, &revoke, &[("authorization", &read)], "").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.send(Method::DELETE, &revoke, &[("authorization", &write)], "").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.send(Method::DELETE, &revoke, &[("authorization", &write)], "").await.status,
+        StatusCode::NOT_FOUND
+    );
+    let gone = h.get(&format!("/s/{token}"), &[]).await;
+    assert_eq!(gone.status, StatusCode::GONE);
+    assert!(gone.text.contains("revoked"), "{}", gone.text);
+    assert_eq!(gone.header("cache-control"), "no-store");
+
+    // Expired links stop working.
+    let short = json_of(
+        &h.send(Method::POST, &shares, &[("authorization", &write), JSON], r#"{"expires_in_hours": 1}"#)
+            .await,
+    );
+    let short_token = short["token"].as_str().unwrap();
+    assert_eq!(h.get(&format!("/s/{short_token}"), &[]).await.status, StatusCode::OK);
+    sqlx::query("UPDATE share_link SET expires_at = '2000-01-01 00:00:00.000000' WHERE id = ?")
+        .bind(short["id"].as_str().unwrap())
+        .execute(h.st.db.pool())
+        .await
+        .unwrap();
+    let expired = h.get(&format!("/s/{short_token}"), &[]).await;
+    assert_eq!(expired.status, StatusCode::GONE);
+    assert!(expired.text.contains("expired"), "{}", expired.text);
+    let statuses: Vec<String> = json_of(&h.get(&shares, &[("authorization", &read)]).await)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["status"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(statuses, ["expired", "revoked"], "newest first");
+
+    // Deleting the report deletes its links.
+    let live = json_of(&h.send(Method::POST, &shares, &[("authorization", &write), JSON], "{}").await);
+    let live_token = live["token"].as_str().unwrap();
+    let del = h.send(Method::DELETE, &format!("/api/reports/{id}"), &[("authorization", &admin)], "").await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{}", del.text);
+    assert_eq!(h.get(&format!("/s/{live_token}"), &[]).await.status, StatusCode::NOT_FOUND);
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM share_link").fetch_one(h.st.db.pool()).await.unwrap();
+    assert_eq!(left, 0);
+}

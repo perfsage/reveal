@@ -140,15 +140,24 @@ async fn ensure_html(st: &AppState, id: &str, force: bool) -> AppResult<(ReportR
     Ok((r, file))
 }
 
+/// The current self-contained HTML export of a ready report.
+pub(crate) async fn html_bytes(st: &AppState, id: &str) -> AppResult<(ReportRow, Vec<u8>)> {
+    let (r, file) = ensure_html(st, id, false).await?;
+    let bytes = tokio::fs::read(&file)
+        .await
+        .map_err(|e| AppError::Internal(format!("reading export {}: {e}", file.display())))?;
+    Ok((r, bytes))
+}
+
 async fn html(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Query(p): Query<ExportParams>,
 ) -> AppResult<Response<Body>> {
-    let (r, file) = ensure_html(&st, &id, p.force()).await?;
-    let bytes = tokio::fs::read(&file)
-        .await
-        .map_err(|e| AppError::Internal(format!("reading export {}: {e}", file.display())))?;
+    if p.force() {
+        ensure_html(&st, &id, true).await?;
+    }
+    let (r, bytes) = html_bytes(&st, &id).await?;
     attachment(&r.name, "html", "text/html; charset=utf-8", bytes)
 }
 

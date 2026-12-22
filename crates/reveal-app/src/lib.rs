@@ -15,6 +15,7 @@ pub mod files;
 pub mod jobs;
 pub mod metadata;
 pub mod migrate;
+pub mod shares;
 pub mod state;
 pub mod tokens;
 pub mod upload;

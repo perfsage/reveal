@@ -279,6 +279,12 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .baseline-head .btn { margin-left: auto; }
 .baseline-deltas { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.5rem; }
 .baseline-none { margin: 0; }
+.shares-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; }
+.shares-card summary { cursor: pointer; }
+.share-form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; margin: 0.75rem 0; }
+.share-created p { margin: 0 0 0.5rem; }
+.share-url { display: flex; gap: 0.5rem; }
+.share-url input { flex: 1; min-width: 0; }
 .cmp-summary { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
 
 /* toasts */

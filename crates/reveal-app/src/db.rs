@@ -221,7 +221,7 @@ pub(crate) fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
 
-fn iso(db_time: &str) -> String {
+pub(crate) fn iso(db_time: &str) -> String {
     let t = db_time.replace(' ', "T");
     if t.ends_with('Z') {
         t
@@ -244,7 +244,7 @@ const REPORT_COLS: &str = "id, name, source_filename, status, created_at, size_b
     engine_version, project, scenario, run_id, release_version, git_sha, environment, testbed_fingerprint, ci_provider, \
     ci_build_url, branch, tags, run_context_json, field_sources, gate_json";
 
-const SCHEMA: [&str; 5] = [
+const SCHEMA: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS report (
         id VARCHAR NOT NULL, name VARCHAR NOT NULL, source_filename VARCHAR NOT NULL,
         status VARCHAR(10) NOT NULL, created_at DATETIME NOT NULL, size_bytes INTEGER NOT NULL,
@@ -265,6 +265,10 @@ const SCHEMA: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS api_token (
         id VARCHAR NOT NULL, name VARCHAR NOT NULL, scope VARCHAR NOT NULL, secret_hash VARCHAR NOT NULL,
         created_at DATETIME NOT NULL, revoked_at DATETIME, PRIMARY KEY (id))",
+    "CREATE TABLE IF NOT EXISTS share_link (
+        id VARCHAR NOT NULL, report_id VARCHAR NOT NULL, secret_hash VARCHAR NOT NULL,
+        created_at DATETIME NOT NULL, expires_at DATETIME NOT NULL, revoked_at DATETIME, PRIMARY KEY (id),
+        FOREIGN KEY(report_id) REFERENCES report (id))",
 ];
 
 /// Columns added since 1.x, all nullable.
@@ -532,9 +536,10 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes a report with its jobs and insights; `true` if the report existed.
+    /// Deletes a report with its jobs, insights and share links; `true` if the report existed.
     pub async fn delete_report(&self, id: &str) -> AppResult<bool> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM share_link WHERE report_id = ?").bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM insight WHERE report_id = ?").bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM job WHERE report_id = ?").bind(id).execute(&mut *tx).await?;
         let n =

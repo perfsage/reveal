@@ -1008,3 +1008,45 @@ async fn gate_must_be_a_json_object_with_a_boolean_passed() {
         .await;
     assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
 }
+
+#[tokio::test]
+async fn the_report_page_creates_lists_and_revokes_share_links() {
+    let h = harness().await;
+    let id = h.ready_report(1_000).await;
+    let page = h.get(&format!("/reports/{id}")).await.text();
+    assert!(page.contains(&format!("hx-get=\"/reports/{id}/shares\"")), "share panel is loaded");
+    let panel = h.get(&format!("/reports/{id}/shares")).await;
+    assert_eq!(panel.status, StatusCode::OK);
+    assert!(panel.text().contains("No share links yet"), "{}", panel.text());
+
+    let req = Request::post(format!("/api/reports/{id}/shares"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("HX-Request", "true")
+        .body(Body::from("expires_in_hours=24"))
+        .unwrap();
+    let made = h.send(req).await;
+    assert_eq!(made.status, StatusCode::OK, "htmx swaps a 200: {}", made.text());
+    let html = made.text().replace("&#x2f;", "/");
+    assert!(html.contains("data-share-path=\"/s/rvs_") && html.contains("shown once"), "{html}");
+    let list = h.get(&format!("/api/reports/{id}/shares")).await.json();
+    let share_id = list["items"][0]["id"].as_str().unwrap().to_string();
+    assert!(html.contains(&format!("hx-delete=\"/api/reports/{id}/shares/{share_id}\"")), "{html}");
+
+    let req = Request::delete(format!("/api/reports/{id}/shares/{share_id}"))
+        .header("HX-Request", "true")
+        .body(Body::empty())
+        .unwrap();
+    let revoked = h.send(req).await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    assert!(revoked.text().contains("Revoked") && !revoked.text().contains("/s/rvs_"), "{}", revoked.text());
+
+    let bad = Request::post(format!("/api/reports/{id}/shares"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("HX-Request", "true")
+        .body(Body::from("expires_in_hours=99999"))
+        .unwrap();
+    let bad = h.send(bad).await;
+    assert_eq!(bad.status, StatusCode::OK, "htmx needs a 200 to show the error");
+    assert!(bad.text().contains("expires_in_hours"), "{}", bad.text());
+    assert_eq!(h.get("/api/reports/missing/shares").await.status, StatusCode::NOT_FOUND);
+}

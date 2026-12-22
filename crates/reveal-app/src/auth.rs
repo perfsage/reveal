@@ -174,8 +174,21 @@ async fn enforced(st: &AppState) -> AppResult<bool> {
         || tokens::any_token_ever(&st.db).await?)
 }
 
+/// Paths served without credentials. A share link (`/s/…`) is its own credential for one report.
 fn is_open(path: &str) -> bool {
-    matches!(path, "/healthz" | "/login" | "/logout") || path.starts_with("/static/")
+    matches!(path, "/healthz" | "/login" | "/logout")
+        || path.starts_with("/static/")
+        || path.starts_with("/s/")
+}
+
+/// `POST /api/reports/{id}/shares` and `DELETE /api/reports/{id}/shares/{share_id}`.
+fn is_share_change(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    match (method, parts.as_slice()) {
+        (&Method::POST, ["", "api", "reports", id, "shares"]) => !id.is_empty(),
+        (&Method::DELETE, ["", "api", "reports", id, "shares", share]) => !id.is_empty() && !share.is_empty(),
+        _ => false,
+    }
 }
 
 fn is_safe(method: &Method) -> bool {
@@ -192,6 +205,7 @@ fn required_scope(method: &Method, path: &str) -> Scope {
         Scope::Ingest
     } else if (*method == Method::PATCH && path.starts_with("/api/reports/"))
         || (*method == Method::POST && path.starts_with("/api/ai/"))
+        || is_share_change(method, path)
     {
         Scope::Write
     } else {

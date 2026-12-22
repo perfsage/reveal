@@ -1,0 +1,44 @@
+<section id="shares" class="card shares-card" aria-label="Share links">
+  <details{% if created or error %} open{% endif %}>
+    <summary><strong>Share</strong> <span class="muted small">read-only links that open this report without signing in</span></summary>
+    {% if created %}
+    <div class="alert alert-success share-created">
+      <p>New link, valid until {{ created.expires_at | datetime_h }}. It is shown once; copy it now.</p>
+      <div class="share-url">
+        <input type="text" class="mono" readonly value="{{ created.path }}" data-share-path="{{ created.path }}" aria-label="Share link">
+        <button type="button" class="btn btn-primary btn-sm" data-copy-share>Copy</button>
+      </div>
+    </div>
+    {% endif %}
+    {% if error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
+    <form class="share-form" hx-post="/api/reports/{{ report_id }}/shares" hx-target="#shares" hx-swap="outerHTML" hx-disabled-elt="find button[type=submit]">
+      <label>Expires after
+        <select name="expires_in_hours">
+          <option value="1">1 hour</option>
+          <option value="24">1 day</option>
+          <option value="168" selected>7 days</option>
+          <option value="720">30 days</option>
+          <option value="{{ max_days * 24 }}">{{ max_days }} days</option>
+        </select>
+      </label>
+      <button type="submit" class="btn btn-outline btn-sm">Create link</button>
+    </form>
+    {% if links %}
+    <table class="data-table share-table">
+      <thead><tr><th>Created</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+      <tbody>
+        {% for l in links %}
+        <tr>
+          <td>{{ l.created_at | datetime_h }}</td>
+          <td>{{ l.expires_at | datetime_h }}</td>
+          <td>{% if l.status == "active" %}<span class="badge badge-ready">Active</span>{% elif l.status == "expired" %}<span class="badge badge-pending">Expired</span>{% else %}<span class="badge badge-failed">Revoked</span>{% endif %}</td>
+          <td>{% if l.status == "active" %}<button type="button" class="btn btn-ghost btn-sm danger" hx-delete="/api/reports/{{ report_id }}/shares/{{ l.id }}" hx-target="#shares" hx-swap="outerHTML" hx-confirm="Revoke this link? Anyone holding it loses access.">Revoke</button>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted small">No share links yet.</p>
+    {% endif %}
+  </details>
+</section>

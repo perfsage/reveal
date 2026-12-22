@@ -455,6 +455,20 @@
   $$("[data-export]").forEach(function (a) {
     a.addEventListener("click", function () { RV.toast("Preparing export — large reports can take a few seconds."); });
   });
+  // Share links: the server returns a path; the browser knows the address it reached us at.
+  function fillShareUrls() {
+    $$("[data-share-path]").forEach(function (input) { input.value = location.origin + input.dataset.sharePath; });
+  }
+  document.body.addEventListener("htmx:afterSettle", fillShareUrls);
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest("[data-copy-share]");
+    if (!b) return;
+    var input = b.parentNode.querySelector("input");
+    input.select();
+    (navigator.clipboard ? navigator.clipboard.writeText(input.value) : Promise.reject(new Error("clipboard unavailable")))
+      .then(function () { RV.toast("Share link copied."); })
+      .catch(function () { RV.toast("Copy failed; select the link and copy it by hand.", "error"); });
+  });
   document.addEventListener("click", function (e) {
     var b = e.target.closest("#ai-copy-btn");
     if (!b) return;

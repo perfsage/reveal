@@ -379,6 +379,7 @@ pub fn router() -> Router<AppState> {
         .route("/reports", get(reports_page))
         .route("/reports/{id}", get(report_page))
         .route("/reports/{id}/baseline", get(baseline_panel))
+        .merge(crate::shares::web_router())
         .route("/compare", get(compare_page))
         .route("/settings", get(settings_page))
         .route("/static/{*path}", get(static_file))

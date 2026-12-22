@@ -35,6 +35,7 @@
 
 {% if ready %}
   <div id="baseline" hx-get="/reports/{{ report.id }}/baseline" hx-trigger="load" hx-swap="outerHTML"></div>
+  <div id="shares" hx-get="/reports/{{ report.id }}/shares" hx-trigger="load" hx-swap="outerHTML"></div>
   <script type="application/json" id="report-data">{{ report | tojson }}</script>
 
   <section id="verdict" class="verdict verdict-loading" aria-live="polite">
