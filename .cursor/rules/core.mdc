@@ -21,6 +21,8 @@ alwaysApply: true
 
 ## Run metadata and auth (2.1)
 - Model and validation: `reveal-engine::run` (server and CLI). Precedence: CI < Run Context < query/flags < form; PATCH marks `manual`. New field: `TEXT_FIELDS`, `CONTEXT_PATHS`, `db::ADDED_COLUMNS`, `REPORT_COLS`, `ReportRow`.
+- `field_sources` must match the Run Context contract (`~/Documents/perfsage-spec`): dotted paths via `CONTEXT_PATHS`, values probe|ci|signalpilot|manual|flag|derived, no entry when unknown.
+- Only `Bearer rvl_…` is ours. With auth off on loopback the guard rejects foreign `Host` (421), so tower test requests must send `host: localhost`.
 - Metadata lives in SQLite only; errors are 422, duplicate `run_id` 409 (a failed report releases it). HTMX edits get 200 with the error in the panel.
 - `auth::guard` wraps every route; unlisted unsafe routes need `admin`, so give new write routes a scope in `required_scope`.
 - Auth is enforced by password, SSO header, any token ever created, or a non-loopback bind without `insecure_no_auth`. `HOST` defaults to `127.0.0.1`; containers set `0.0.0.0` plus a password.

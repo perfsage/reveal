@@ -61,6 +61,7 @@ Open **http://localhost:8000** → upload a results file → explore charts → 
 | `PERFSAGE_ADMIN_PASSWORD` | — | **Yes**, unless running open — browser sign-in |
 | `REVEAL_INSECURE_NO_AUTH` | `false` | Set `true` to run without authentication |
 | `REVEAL_TRUSTED_USER_HEADER` | — | No — header set by your SSO proxy |
+| `REVEAL_ALLOWED_HOSTS` | — | No — restricts an unauthenticated server to these host names |
 
 API tokens: `docker exec perfsage-reveal reveal token create --name ci --scope ingest`. See [Securing Reveal](https://github.com/perfsage/reveal#securing-reveal).
 

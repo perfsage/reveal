@@ -71,6 +71,10 @@ fi
 code="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/reports/does-not-exist")"
 [ "$code" = 404 ] || fail "missing report returned $code, expected 404"
 
+# A DNS-rebinding page reaches loopback under its own name.
+rebound="$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$BASE/api/reports")"
+[ "$rebound" = 421 ] || fail "foreign Host returned $rebound, expected 421"
+
 # Run metadata survives the round trip.
 curl -fs -X PATCH -H 'content-type: application/json' -d '{"release_version":"9.9"}' "$BASE/api/reports/$A/metadata" >/dev/null \
   || fail "metadata PATCH failed"

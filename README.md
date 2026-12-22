@@ -207,6 +207,7 @@ Reports keep their names, SLO overrides and AI insights. See the [CHANGELOG](CHA
 | `PERFSAGE_ADMIN_PASSWORD` | unset | Enables the browser sign-in form |
 | `REVEAL_TRUSTED_USER_HEADER` | unset | Header an SSO proxy sets to the signed-in user |
 | `REVEAL_INSECURE_NO_AUTH` | `false` | Listen beyond this machine without authentication |
+| `REVEAL_ALLOWED_HOSTS` | unset | Extra `Host` names served while authentication is off (`name` or `name:port`, comma-separated) |
 | `CHROME_BIN` | auto-detected | Chrome or Chromium for PDF export |
 | `DEBUG` | `false` | Verbose logging |
 
@@ -216,7 +217,10 @@ Reports keep their names, SLO overrides and AI insights. See the [CHANGELOG](CHA
 
 On `127.0.0.1` (the default) Reveal needs no sign-in. To listen on any other address, configure authentication, or it refuses to start. `--insecure-no-auth` / `REVEAL_INSECURE_NO_AUTH=true` overrides that: anyone who can reach the port can then read and delete reports.
 
-- **Browser sign-in:** set `PERFSAGE_ADMIN_PASSWORD`. Sessions last 12 hours and end when the password changes.
+While authentication is off on `127.0.0.1`, Reveal answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]` (anything else is `421`), which stops DNS-rebinding web pages. Behind a local reverse proxy, list the public name: `REVEAL_ALLOWED_HOSTS=reveal.corp.example`. Setting it also restricts an insecure non-loopback server to those names.
+
+- **Browser sign-in:** set `PERFSAGE_ADMIN_PASSWORD`. Sessions last 12 hours and end when the password changes. Password checks run one at a time; after 5 failures in a minute the delay doubles (up to 8 s), and a full queue answers `429`.
+- **Sessions are stateless.** "Sign out" removes the cookie from that browser but does **not** revoke a copy of it, which stays valid until its 12-hour expiry. To end every session at once, change the password, or rotate `PERFSAGE_SECRET`: stop the server, set a new random value (`openssl rand -hex 24`), start it again. Rotating the secret also makes saved AI provider keys unreadable, so enter them again under Settings.
 - **API tokens** for CI and scripts, sent as `Authorization: Bearer <token>`:
 
   ```bash
@@ -233,9 +237,10 @@ On `127.0.0.1` (the default) Reveal needs no sign-in. To listen on any other add
   | `admin` | everything, including delete, flush and settings |
 
   Run `token` commands with the same `DATABASE_URL` as the server (in Docker: `docker exec perfsage-reveal reveal token create …`). Creating the first token turns authentication on, even on `127.0.0.1`; with tokens alone the browser UI is closed, so set a password too.
+- Only bearer tokens starting `rvl_` are read by Reveal; a proxy's own ID token in `Authorization` is ignored.
 - **SSO proxy** (oauth2-proxy, Pomerium, Cloudflare Access): set `REVEAL_TRUSTED_USER_HEADER=X-Forwarded-User` (or the header your proxy sends). A request carrying it is signed in as admin, so the proxy **must** be the only way to reach Reveal and **must** overwrite any client-supplied value. It must also pass the original `Host` header through: browser posts whose `Origin` does not match `Host` are refused.
 
-Use HTTPS (a reverse proxy) on anything but a trusted network. `/healthz` is always open.
+Use HTTPS (a reverse proxy) on anything but a trusted network; the session cookie is marked `Secure` when the first value of `X-Forwarded-Proto` is `https`. `/healthz` needs no credentials.
 
 ---
 
@@ -251,6 +256,10 @@ curl -H "Authorization: Bearer $REVEAL_TOKEN" \
 ```
 
 Fields: `project`, `scenario`, `run_id` (unique; a repeat is `409`), `release_version`, `git_sha`, `environment`, `testbed_fingerprint`, `ci_provider`, `ci_build_url`, `branch`, `tags`, and `run_context` (a PerfSage Run Context JSON document, kept as sent). They work as form fields or query parameters on every upload endpoint.
+
+Limits (beyond them the request is `422`, naming the field): `project`, `scenario`, `release_version`, `environment` 200 characters; `run_id`, `git_sha` 128; `ci_provider` 64; `branch` 255; `ci_build_url` 2048 and `http(s)` only; `testbed_fingerprint` must be `sha256:` plus 64 lower-case hex digits; up to 64 tags with keys of 64 and values of 256 characters; `run_context` 64 KiB. No control characters.
+
+A `run_context` document needs `schema` (`perfsage.run-context/1.x`), `run_id` and `project`. `field_sources` in the metadata is keyed by Run Context path (`release.version`, `environment.name`, `ci.url`, …) with `probe`, `ci`, `signalpilot`, `manual`, `flag` or `derived`; a field with no known origin has no entry.
 
 - `GET` / `PATCH /api/reports/{id}/metadata`: read or partially update (`null` clears).
 - `GET /api/reports?project=…&scenario=…&environment=…`: filter the list.
@@ -290,7 +299,7 @@ reveal analyze results.jtl --project checkout --scenario peak --release 1.4.3 \
        --env perf-lab --tag nightly=yes --run-context run-context.json --json
 ```
 
-Commit, branch and build URL are picked up from GitHub Actions, GitLab CI and Jenkins; the run context file overrides them and flags override both. `analyze` does not upload: send the same values with the upload to store them on a server.
+Commit, branch and build URL are picked up from GitHub Actions, GitLab CI and Jenkins (`BRANCH_NAME`, else `GIT_BRANCH`); the run context file overrides them and flags override both. An unusable CI value is skipped with a warning; a bad flag or file is an error. `analyze` does not upload: send the same values with the upload to store them on a server.
 
 Other commands: `reveal token` (API tokens), `reveal gen` (synthetic data in every format), `reveal chart` (chart payloads as JSON), `reveal migrate`.
 
