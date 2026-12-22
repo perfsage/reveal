@@ -1,11 +1,12 @@
 //! Router assembly, startup and graceful shutdown.
 
-use crate::config::Settings;
+use crate::config::{is_loopback, Settings};
 use crate::db::Db;
 use crate::jobs::recover_interrupted;
 use crate::state::AppState;
 use crate::tokens::{self, Scope, TokenRow};
-use crate::{api, upload, web};
+use crate::{api, auth, upload, web};
+use axum::middleware;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
@@ -24,9 +25,11 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .merge(web::router())
+        .merge(auth::router())
         .nest("/api/uploads", upload::router())
         .nest("/api", api::router())
         .fallback(web::fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), auth::guard))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -77,10 +80,36 @@ async fn shutdown_signal() {
     tokio::select! { () = ctrl_c => {}, () = term => {} }
 }
 
+/// Refuses to expose an unauthenticated server beyond this machine.
+pub async fn check_bind(settings: &Settings, db: &Db) -> Result<(), String> {
+    if is_loopback(&settings.host)
+        || settings.insecure_no_auth
+        || settings.admin_password.is_some()
+        || settings.trusted_user_header.is_some()
+        || tokens::has_active_token(db).await.map_err(|e| format!("checking for API tokens: {e}"))?
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to listen on {host}:{port} without authentication: anyone who can reach it could read and delete reports. \
+         Either configure authentication (set PERFSAGE_ADMIN_PASSWORD, or create a token with `reveal token create`, \
+         or set REVEAL_TRUSTED_USER_HEADER behind an SSO proxy), or accept the risk with \
+         REVEAL_INSECURE_NO_AUTH=true (`reveal serve --insecure-no-auth`). To serve this machine only, use HOST=127.0.0.1.",
+        host = settings.host,
+        port = settings.port
+    ))
+}
+
 /// Runs the server until Ctrl-C / SIGTERM.
 pub async fn serve(settings: Settings) -> Result<(), String> {
     init_tracing(settings.debug);
     let addr = format!("{}:{}", settings.host, settings.port);
+    // Checked before `build_state`, which marks unfinished jobs as failed.
+    check_bind(&settings, &open_db(&settings.database_path()).await?).await?;
+    if !is_loopback(&settings.host) && settings.insecure_no_auth {
+        tracing::warn!(%addr, "REVEAL_INSECURE_NO_AUTH is set: authentication is not required by the bind check");
+    }
+    let bind = (settings.host.trim_start_matches('[').trim_end_matches(']').to_string(), settings.port);
     let st = build_state(settings).await?;
     let reaper = st.clone();
     tokio::spawn(async move {
@@ -92,7 +121,7 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
             }
         }
     });
-    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| format!("binding {addr}: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| format!("binding {addr}: {e}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "PerfSage Reveal listening");
     axum::serve(listener, router(st))
         .with_graceful_shutdown(shutdown_signal())

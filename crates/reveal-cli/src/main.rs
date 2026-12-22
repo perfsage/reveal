@@ -33,6 +33,9 @@ enum Command {
         /// Port (overrides PORT).
         #[arg(long)]
         port: Option<u16>,
+        /// Listen beyond this machine without authentication (REVEAL_INSECURE_NO_AUTH).
+        #[arg(long)]
+        insecure_no_auth: bool,
     },
     /// Manage API tokens (stored in the server's database).
     Token {
@@ -165,7 +168,7 @@ enum Outcome {
 
 fn run(cli: Cli) -> Result<Outcome, String> {
     match cli.command {
-        Command::Serve { host, port } => {
+        Command::Serve { host, port, insecure_no_auth } => {
             let mut settings = reveal_app::config::Settings::from_env().map_err(|e| e.to_string())?;
             if let Some(h) = host {
                 settings.host = h;
@@ -173,6 +176,7 @@ fn run(cli: Cli) -> Result<Outcome, String> {
             if let Some(p) = port {
                 settings.port = p;
             }
+            settings.insecure_no_auth |= insecure_no_auth;
             reveal_app::app::serve_blocking(settings).map(|()| Outcome::Done)
         }
         Command::Token { command } => command.run().map(|()| Outcome::Done),

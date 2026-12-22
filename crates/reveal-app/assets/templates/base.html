@@ -31,6 +31,7 @@
       <a href="/settings"{% if active == "settings" %} class="active" aria-current="page"{% endif %}>Settings</a>
     </nav>
     <span class="nav-spacer"></span>
+    {% if can_logout %}<form class="logout-form" method="post" action="/logout"><button type="submit">Sign out</button></form>{% endif %}
     <button type="button" class="icon-btn" id="theme-toggle" title="Toggle dark mode" aria-label="Toggle dark mode">
       <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.8.88-3.4 2.26-4.4A9.2 9.2 0 0 0 12 3Z"/></svg>
     </button>

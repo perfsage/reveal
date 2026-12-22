@@ -288,3 +288,9 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .run-meta summary { cursor: pointer; }
 .run-meta-form { margin-top: 0.6rem; }
 .filter-bar input.meta-filter { flex: 0 1 150px; min-width: 110px; }
+
+/* sign in */
+.login-card { max-width: 380px; margin: 3rem auto; }
+.login-card label { margin-bottom: 1rem; }
+.logout-form { margin: 0; }
+.logout-form button { background: transparent; border: 1px solid rgba(255, 255, 255, 0.2); color: inherit; border-radius: 8px; padding: 0.35rem 0.8rem; font: inherit; cursor: pointer; }

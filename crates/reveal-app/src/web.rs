@@ -190,6 +190,7 @@ async fn dashboard(State(st): State<AppState>) -> AppResult<Html<String>> {
         "index.html",
         json!({
             "active": "dashboard",
+            "can_logout": st.settings.admin_password.is_some(),
             "total": total,
             "ready": n("READY"),
             "processing": n("PROCESSING") + n("PENDING"),
@@ -223,6 +224,7 @@ async fn reports_page(
         .map_err(|e| AppError::Internal(format!("encoding report filters {filters:?}: {e}")))?;
     let mut ctx = json!({
         "active": "reports",
+        "can_logout": st.settings.admin_password.is_some(),
         "items": items,
         "total": total,
         "page": page_no,
@@ -258,6 +260,7 @@ async fn report_ctx(st: &AppState, id: &str) -> AppResult<Option<Value>> {
     let ai_key = ai::configured_provider(st).await.map(|p| p.is_some()).unwrap_or(false);
     Ok(Some(json!({
         "active": "reports",
+        "can_logout": st.settings.admin_password.is_some(),
         "report": api::report_json(&r),
         "run": run_view(&r.run_metadata()?)?,
         "ready": r.status == "READY",
@@ -284,6 +287,7 @@ async fn compare_page(State(st): State<AppState>, Query(p): Query<CompareParams>
         "compare.html",
         json!({
             "active": "compare",
+            "can_logout": st.settings.admin_password.is_some(),
             "reports": rows.iter().map(api::report_json).collect::<Vec<_>>(),
             "a": p.a.unwrap_or_default(),
             "b": p.b.unwrap_or_default(),
@@ -314,6 +318,7 @@ async fn settings_page(State(st): State<AppState>) -> AppResult<Html<String>> {
         "settings.html",
         json!({
             "active": "settings",
+            "can_logout": st.settings.admin_password.is_some(),
             "providers": providers,
             "slo": {"p90_ms": slo.p90_ms, "p99_ms": slo.p99_ms, "error_rate_pct": slo.error_rate_pct, "apdex_t": slo.apdex_t},
             "max_upload_bytes": st.settings.max_upload_bytes,

@@ -1,0 +1,291 @@
+//! Bind safety, token scopes, the login cookie, trusted-header SSO and Origin checks.
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use reveal_app::app::{build_state, router, serve};
+use reveal_app::config::Settings;
+use reveal_app::state::AppState;
+use reveal_app::tokens::{self, Scope};
+use tower::ServiceExt;
+
+fn settings(dir: &std::path::Path) -> Settings {
+    Settings {
+        debug: false,
+        database_url: dir.join("t.db").display().to_string(),
+        data_dir: dir.join("data"),
+        secret: "test-secret".into(),
+        max_upload_bytes: 1 << 30,
+        host: "127.0.0.1".into(),
+        port: 0,
+        chrome_bin: None,
+        admin_password: None,
+        trusted_user_header: None,
+        insecure_no_auth: false,
+    }
+}
+
+struct Harness {
+    app: Router,
+    st: AppState,
+    _dir: tempfile::TempDir,
+}
+
+async fn harness(configure: impl FnOnce(&mut Settings)) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = settings(dir.path());
+    configure(&mut s);
+    let st = build_state(s).await.unwrap();
+    Harness { app: router(st.clone()), st, _dir: dir }
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: axum::http::HeaderMap,
+    text: String,
+}
+
+impl Resp {
+    fn header(&self, name: &str) -> &str {
+        self.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+    }
+}
+
+impl Harness {
+    async fn send(&self, method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> Resp {
+        let mut req = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let res = self.app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        Resp { status, headers, text: String::from_utf8_lossy(&body).into_owned() }
+    }
+    async fn get(&self, uri: &str, headers: &[(&str, &str)]) -> Resp {
+        self.send(Method::GET, uri, headers, "").await
+    }
+    async fn token(&self, scope: Scope) -> String {
+        format!("Bearer {}", tokens::create(&self.st.db, scope.as_str(), scope).await.unwrap().1)
+    }
+}
+
+const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+
+#[tokio::test]
+async fn refuses_a_non_loopback_bind_without_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = settings(dir.path());
+    s.host = "0.0.0.0".into();
+    let err = serve(s.clone()).await.unwrap_err();
+    for needle in ["0.0.0.0", "PERFSAGE_ADMIN_PASSWORD", "--insecure-no-auth", "REVEAL_INSECURE_NO_AUTH"] {
+        assert!(err.contains(needle), "{needle}: {err}");
+    }
+    // A revoked token is not a way to log in, so it does not allow the bind either.
+    let st = build_state(s.clone()).await.unwrap();
+    let (row, _) = tokens::create(&st.db, "t", Scope::Admin).await.unwrap();
+    tokens::revoke(&st.db, &row.id).await.unwrap();
+    assert!(serve(s).await.is_err());
+}
+
+#[tokio::test]
+async fn every_way_of_configuring_auth_allows_the_bind() {
+    use reveal_app::app::check_bind;
+    let dir = tempfile::tempdir().unwrap();
+    let st = build_state(settings(dir.path())).await.unwrap();
+    let mut s = settings(dir.path());
+    s.host = "0.0.0.0".into();
+    assert!(check_bind(&s, &st.db).await.is_err());
+    for configure in [
+        (|s: &mut Settings| s.admin_password = Some("pw".into())) as fn(&mut Settings),
+        |s| s.trusted_user_header = Some("x-user".into()),
+        |s| s.insecure_no_auth = true,
+        |s| s.host = "127.0.0.1".into(),
+    ] {
+        let mut s = s.clone();
+        configure(&mut s);
+        check_bind(&s, &st.db).await.unwrap();
+    }
+    tokens::create(&st.db, "t", Scope::Admin).await.unwrap();
+    check_bind(&s, &st.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_exposed_server_stays_closed_after_the_last_token_is_revoked() {
+    let h = harness(|s| s.host = "0.0.0.0".into()).await;
+    assert_eq!(h.get("/api/reports", &[]).await.status, StatusCode::UNAUTHORIZED);
+    let explicit = harness(|s| {
+        s.host = "0.0.0.0".into();
+        s.insecure_no_auth = true;
+    })
+    .await;
+    assert_eq!(explicit.get("/api/reports", &[]).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn token_scopes_distinguish_401_from_403() {
+    let h = harness(|_| {}).await;
+    assert_eq!(h.get("/api/reports", &[]).await.status, StatusCode::OK, "no auth configured yet");
+    let read = h.token(Scope::Read).await;
+    let ingest = h.token(Scope::Ingest).await;
+    let write = h.token(Scope::Write).await;
+    let admin = h.token(Scope::Admin).await;
+
+    let anon = h.get("/api/reports", &[]).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "creating a token turns auth on");
+    assert_eq!(anon.header("www-authenticate"), "Bearer");
+    let bad = h.get("/api/reports", &[("authorization", "Bearer rvl_x_y")]).await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get("/healthz", &[]).await.status, StatusCode::OK);
+    assert_eq!(h.get("/static/app.css", &[]).await.status, StatusCode::OK);
+
+    // (method, path, the scopes that get past auth)
+    let cases = [
+        (Method::GET, "/api/reports", [true, true, true, true]),
+        (Method::POST, "/api/uploads/paste", [false, true, false, true]),
+        (Method::DELETE, "/api/uploads/sessions/x", [false, true, false, true]),
+        (Method::POST, "/api/jobs/x/cancel", [false, true, false, true]),
+        (Method::PATCH, "/api/reports/x", [false, false, true, true]),
+        (Method::PATCH, "/api/reports/x/metadata", [false, false, true, true]),
+        (Method::POST, "/api/ai/x/generate", [false, false, true, true]),
+        (Method::DELETE, "/api/reports/x", [false, false, false, true]),
+        (Method::POST, "/api/reports/flush", [false, false, false, true]),
+        (Method::POST, "/api/settings/ai-key", [false, false, false, true]),
+        (Method::POST, "/api/settings/slo", [false, false, false, true]),
+        (Method::POST, "/api/anything-new", [false, false, false, true]),
+    ];
+    for (method, path, allowed) in cases {
+        for (auth, ok) in [&read, &ingest, &write, &admin].into_iter().zip(allowed) {
+            let r = h.send(method.clone(), path, &[("authorization", auth)], "").await;
+            assert_ne!(r.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(
+                r.status != StatusCode::FORBIDDEN,
+                ok,
+                "{method} {path} {auth}: {} {}",
+                r.status,
+                r.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn login_sets_a_signed_cookie_that_opens_the_ui() {
+    let h = harness(|s| s.admin_password = Some("correct horse".into())).await;
+    let page = h.get("/reports?project=a", &[]).await;
+    assert_eq!(page.status, StatusCode::SEE_OTHER);
+    assert_eq!(page.header("location"), "/login?next=%2Freports%3Fproject%3Da");
+    assert_eq!(h.get("/api/reports", &[]).await.status, StatusCode::UNAUTHORIZED);
+    let hx = h.get("/reports", &[("hx-request", "true")]).await;
+    assert_eq!((hx.status, hx.header("hx-redirect")), (StatusCode::UNAUTHORIZED, "/login"));
+    let form = h.get("/login", &[]).await;
+    assert!(form.status == StatusCode::OK && form.text.contains("name=\"password\""), "{}", form.text);
+
+    let wrong = h.send(Method::POST, "/login", &[FORM], "password=nope&next=%2F").await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    assert!(wrong.text.contains("Wrong password") && wrong.header("set-cookie").is_empty());
+
+    let ok = h.send(Method::POST, "/login", &[FORM], "password=correct+horse&next=%2Freports").await;
+    assert_eq!((ok.status, ok.header("location")), (StatusCode::SEE_OTHER, "/reports"));
+    let set = ok.header("set-cookie").to_string();
+    for flag in ["HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=43200"] {
+        assert!(set.contains(flag), "{flag}: {set}");
+    }
+    assert!(!set.contains("Secure"), "plain HTTP: {set}");
+    let cookie = set.split(';').next().unwrap();
+    let page = h.get("/reports", &[("cookie", cookie)]).await;
+    assert!(page.status == StatusCode::OK && page.text.contains("action=\"/logout\""));
+    let del = h.send(Method::DELETE, "/api/reports/x", &[("cookie", cookie)], "").await;
+    assert_eq!(del.status, StatusCode::NOT_FOUND, "a session is admin");
+
+    let flipped = if cookie.ends_with('0') { "1" } else { "0" };
+    let forged = format!("{}{flipped}", &cookie[..cookie.len() - 1]);
+    let extended = cookie.replacen("reveal_session=", "reveal_session=9", 1);
+    for bad in [forged.as_str(), extended.as_str(), "reveal_session=junk"] {
+        assert_eq!(h.get("/api/reports", &[("cookie", bad)]).await.status, StatusCode::UNAUTHORIZED, "{bad}");
+    }
+
+    let other = harness(|s| s.admin_password = Some("changed".into())).await;
+    assert_eq!(
+        other.get("/api/reports", &[("cookie", cookie)]).await.status,
+        StatusCode::UNAUTHORIZED,
+        "a new password ends old sessions"
+    );
+
+    let out = h.send(Method::POST, "/logout", &[("cookie", cookie)], "").await;
+    assert!(out.header("set-cookie").contains("Max-Age=0"), "{:?}", out.headers);
+
+    let tls = h
+        .send(Method::POST, "/login", &[FORM, ("x-forwarded-proto", "https")], "password=correct+horse")
+        .await;
+    assert!(tls.header("set-cookie").contains("Secure"));
+    let open =
+        h.send(Method::POST, "/login", &[FORM], "password=correct+horse&next=%2F%2Fevil.example").await;
+    assert_eq!(open.header("location"), "/", "no open redirect");
+}
+
+#[tokio::test]
+async fn cross_origin_posts_are_rejected() {
+    let h = harness(|s| s.admin_password = Some("pw".into())).await;
+    let login = h.send(Method::POST, "/login", &[FORM], "password=pw").await;
+    let cookie = login.header("set-cookie").split(';').next().unwrap().to_string();
+    let post = |origin: &'static str| {
+        let h = &h;
+        let cookie = cookie.clone();
+        async move {
+            let headers =
+                [("cookie", cookie.as_str()), ("host", "reveal.local:8000"), ("origin", origin), FORM];
+            h.send(Method::POST, "/api/settings/slo", &headers, "p90_ms=10").await
+        }
+    };
+    assert_eq!(post("http://reveal.local:8000").await.status, StatusCode::OK);
+    for origin in ["http://evil.example", "http://reveal.local:9000", "null"] {
+        let r = post(origin).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{origin}");
+        assert!(r.text.contains("Origin"), "{}", r.text);
+    }
+    let login_csrf = h
+        .send(
+            Method::POST,
+            "/login",
+            &[FORM, ("host", "a"), ("origin", "http://evil.example")],
+            "password=pw",
+        )
+        .await;
+    assert_eq!(login_csrf.status, StatusCode::FORBIDDEN);
+    let bearer = h.token(Scope::Admin).await;
+    let api = h
+        .send(
+            Method::POST,
+            "/api/settings/slo",
+            &[("authorization", &bearer), ("origin", "http://x"), FORM],
+            "p90_ms=10",
+        )
+        .await;
+    assert_eq!(api.status, StatusCode::OK, "bearer tokens are not ambient credentials");
+
+    let open = harness(|_| {}).await;
+    let r = open
+        .send(
+            Method::POST,
+            "/api/settings/slo",
+            &[("host", "127.0.0.1:8000"), ("origin", "http://evil.example"), FORM],
+            "",
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "drive-by form posts are blocked even without auth");
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_header_authenticates() {
+    let h = harness(|s| s.trusted_user_header = Some("x-forwarded-user".into())).await;
+    assert_eq!(h.get("/api/reports", &[]).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get("/api/reports", &[("x-forwarded-user", "")]).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get("/api/reports", &[("x-forwarded-user", "ana")]).await.status, StatusCode::OK);
+    let page = h.get("/", &[]).await;
+    assert_eq!(page.status, StatusCode::UNAUTHORIZED);
+    assert!(page.text.contains("PERFSAGE_ADMIN_PASSWORD"), "no login form to send them to: {}", page.text);
+    let r = h.get("/api/reports", &[("x-user", "ana")]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
