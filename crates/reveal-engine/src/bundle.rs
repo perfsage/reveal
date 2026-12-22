@@ -7,6 +7,7 @@
 //! frozen copy of the previous layout that maps to the new one in [`decode`].
 
 use crate::rollup::Report;
+use bincode::Options;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -16,6 +17,16 @@ const MAGIC_V2: &[u8; 4] = b"RVL2";
 
 /// Layout of `Report` written by this build.
 pub const SCHEMA_VERSION: u16 = 1;
+
+/// Decoded bytes allowed per byte of bundle file, between [`DECODE_FLOOR`] and [`DECODE_CAP`].
+/// Bundles compress well, so the factor is generous.
+const DECODE_FACTOR: u64 = 1024;
+const DECODE_FLOOR: u64 = 64 << 20;
+const DECODE_CAP: u64 = 2 << 30;
+
+fn decode_limit(file_size: u64) -> u64 {
+    file_size.saturating_mul(DECODE_FACTOR).clamp(DECODE_FLOOR, DECODE_CAP)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
@@ -33,6 +44,8 @@ pub enum BundleError {
         "bundle {path} is truncated or corrupt: header declares {declared} payload bytes, found {found}"
     )]
     Length { path: String, declared: u64, found: u64 },
+    #[error("bundle {path} is corrupt: decoding it would need more than {limit} bytes")]
+    TooLarge { path: String, limit: u64 },
     #[error("encoding or decoding bundle {path}: {source}")]
     Decode {
         path: String,
@@ -69,7 +82,7 @@ pub fn save(report: &Report, path: &Path) -> Result<u64, BundleError> {
 }
 
 /// Decodes a compressed payload of the given schema version into the current `Report`.
-fn decode(payload: impl Read, version: u16, path: &str) -> Result<Report, BundleError> {
+fn decode(payload: impl Read, version: u16, limit: u64, path: &str) -> Result<Report, BundleError> {
     if version != SCHEMA_VERSION {
         return Err(BundleError::UnsupportedVersion {
             path: path.to_string(),
@@ -79,7 +92,17 @@ fn decode(payload: impl Read, version: u16, path: &str) -> Result<Report, Bundle
     }
     let dec = zstd::stream::read::Decoder::new(payload)
         .map_err(|source| BundleError::Io { path: path.to_string(), source })?;
-    bincode::deserialize_from(dec).map_err(|source| BundleError::Decode { path: path.to_string(), source })
+    // The options of `bincode::serialize_into` (fixint, little endian), plus a size limit
+    // so that a corrupt length cannot trigger a huge allocation.
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(limit)
+        .deserialize_from(dec)
+        .map_err(|source| match *source {
+            bincode::ErrorKind::SizeLimit => BundleError::TooLarge { path: path.to_string(), limit },
+            _ => BundleError::Decode { path: path.to_string(), source },
+        })
 }
 
 pub fn load(path: &Path) -> Result<Report, BundleError> {
@@ -91,7 +114,7 @@ pub fn load(path: &Path) -> Result<Report, BundleError> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic).map_err(io)?;
     let mut report = match &magic {
-        MAGIC_V1 => decode(r, 1, &p)?,
+        MAGIC_V1 => decode(r, 1, decode_limit(size), &p)?,
         MAGIC_V2 => {
             let mut version = [0u8; 2];
             r.read_exact(&mut version).map_err(io)?;
@@ -103,7 +126,7 @@ pub fn load(path: &Path) -> Result<Report, BundleError> {
             if version <= SCHEMA_VERSION && declared != found {
                 return Err(BundleError::Length { path: p, declared, found });
             }
-            decode(r, version, &p)?
+            decode(r, version, decode_limit(size), &p)?
         }
         _ => return Err(BundleError::BadMagic { path: p, found: magic }),
     };
@@ -199,5 +222,35 @@ mod tests {
         let err = load(&path).unwrap_err().to_string();
         let declared = bytes.len() - 14;
         assert!(err.contains("truncated") && err.contains(&declared.to_string()), "{err}");
+    }
+
+    #[test]
+    fn a_corrupt_huge_string_length_is_refused_before_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = load(&fixture()).unwrap();
+        r.meta.source_name = "MARKER-NAME".into();
+        let mut raw = bincode::serialize(&r).unwrap();
+        let at = raw.windows(11).position(|w| w == b"MARKER-NAME").unwrap();
+        raw[at - 8..at].copy_from_slice(&(1u64 << 30).to_le_bytes());
+        let payload = zstd::encode_all(Cursor::new(raw), 3).unwrap();
+        for (name, header) in [
+            ("v1.rvl", b"RVL1".to_vec()),
+            (
+                "v2.rvl",
+                [b"RVL2".as_slice(), &1u16.to_le_bytes(), &(payload.len() as u64).to_le_bytes()].concat(),
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [header, payload.clone()].concat()).unwrap();
+            let err = load(&path).unwrap_err().to_string();
+            assert!(err.contains("corrupt") && err.contains(&DECODE_FLOOR.to_string()), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_decode_limit_scales_with_the_file_between_a_floor_and_a_cap() {
+        assert_eq!(decode_limit(10), DECODE_FLOOR);
+        assert_eq!(decode_limit(1 << 20), DECODE_FACTOR << 20);
+        assert_eq!(decode_limit(u64::MAX), DECODE_CAP);
     }
 }
