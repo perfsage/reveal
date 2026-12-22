@@ -6,8 +6,13 @@
 //! bincode is positional: changing `Report` means bumping [`SCHEMA_VERSION`] and keeping a
 //! frozen copy of the previous layout that maps to the new one in [`decode`].
 
-use crate::rollup::Report;
+use crate::rollup::hist::SortedHist;
+use crate::rollup::series::Series;
+use crate::rollup::stats::{CorrMatrix, Moments};
+use crate::rollup::{GlobalCell, LabelStats, Meta, Report, ScatterPt, SlowRow, Totals};
 use bincode::Options;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -16,7 +21,7 @@ const MAGIC_V1: &[u8; 4] = b"RVL1";
 const MAGIC_V2: &[u8; 4] = b"RVL2";
 
 /// Layout of `Report` written by this build.
-pub const SCHEMA_VERSION: u16 = 1;
+pub const SCHEMA_VERSION: u16 = 2;
 
 /// Decoded bytes allowed per byte of bundle file, between [`DECODE_FLOOR`] and [`DECODE_CAP`].
 /// Bundles compress well, so the factor is generous.
@@ -81,17 +86,80 @@ pub fn save(report: &Report, path: &Path) -> Result<u64, BundleError> {
     Ok(std::fs::metadata(path).map_err(io)?.len())
 }
 
-/// Decodes a compressed payload of the given schema version into the current `Report`.
-fn decode(payload: impl Read, version: u16, limit: u64, path: &str) -> Result<Report, BundleError> {
-    if version != SCHEMA_VERSION {
-        return Err(BundleError::UnsupportedVersion {
-            path: path.to_string(),
-            found: version,
-            supported: SCHEMA_VERSION,
-        });
+/// Schema 1 layout of [`Totals`]: no record of when the last request finished.
+#[derive(Deserialize)]
+struct TotalsV1 {
+    rows: u64,
+    min_ts: i64,
+    max_ts: i64,
+    max_elapsed: i64,
+    n_success: u64,
+    n_bytes: u64,
+    n_sent: u64,
+    n_grp: u64,
+    n_all: u64,
+    n_latency: u64,
+    n_connect: u64,
+    n_idle: u64,
+}
+
+impl From<TotalsV1> for Totals {
+    fn from(t: TotalsV1) -> Totals {
+        Totals {
+            rows: t.rows,
+            min_ts: t.min_ts,
+            max_ts: t.max_ts,
+            max_elapsed: t.max_elapsed,
+            max_end_ts: t.max_ts + t.max_elapsed,
+            n_success: t.n_success,
+            n_bytes: t.n_bytes,
+            n_sent: t.n_sent,
+            n_grp: t.n_grp,
+            n_all: t.n_all,
+            n_latency: t.n_latency,
+            n_connect: t.n_connect,
+            n_idle: t.n_idle,
+        }
     }
-    let dec = zstd::stream::read::Decoder::new(payload)
-        .map_err(|source| BundleError::Io { path: path.to_string(), source })?;
+}
+
+/// Schema 1 layout of [`Report`], written by 2.0.
+#[derive(Deserialize)]
+struct ReportV1 {
+    meta: Meta,
+    labels: Vec<String>,
+    codes: Vec<String>,
+    per_label: Vec<LabelStats>,
+    overall_hist: SortedHist,
+    overall_moments: Moments,
+    global: Series<GlobalCell>,
+    corr: CorrMatrix,
+    scatter: Vec<ScatterPt>,
+    slowest: Vec<SlowRow>,
+    err_pairs: Vec<(u32, u32, u64)>,
+    totals: TotalsV1,
+}
+
+impl From<ReportV1> for Report {
+    fn from(r: ReportV1) -> Report {
+        Report {
+            meta: r.meta,
+            labels: r.labels,
+            codes: r.codes,
+            per_label: r.per_label,
+            overall_hist: r.overall_hist,
+            overall_moments: r.overall_moments,
+            global: r.global,
+            corr: r.corr,
+            scatter: r.scatter,
+            slowest: r.slowest,
+            err_pairs: r.err_pairs,
+            totals: r.totals.into(),
+        }
+    }
+}
+
+fn read_report<T: DeserializeOwned>(dec: impl Read, limit: u64, path: &str) -> Result<T, BundleError> {
     // The options of `bincode::serialize_into` (fixint, little endian), plus a size limit
     // so that a corrupt length cannot trigger a huge allocation.
     bincode::DefaultOptions::new()
@@ -103,6 +171,24 @@ fn decode(payload: impl Read, version: u16, limit: u64, path: &str) -> Result<Re
             bincode::ErrorKind::SizeLimit => BundleError::TooLarge { path: path.to_string(), limit },
             _ => BundleError::Decode { path: path.to_string(), source },
         })
+}
+
+/// Decodes a compressed payload of the given schema version into the current `Report`.
+fn decode(payload: impl Read, version: u16, limit: u64, path: &str) -> Result<Report, BundleError> {
+    if !(1..=SCHEMA_VERSION).contains(&version) {
+        return Err(BundleError::UnsupportedVersion {
+            path: path.to_string(),
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let dec = zstd::stream::read::Decoder::new(payload)
+        .map_err(|source| BundleError::Io { path: path.to_string(), source })?;
+    if version == 1 {
+        read_report::<ReportV1>(dec, limit, path).map(Report::from)
+    } else {
+        read_report(dec, limit, path)
+    }
 }
 
 pub fn load(path: &Path) -> Result<Report, BundleError> {
@@ -184,6 +270,8 @@ mod tests {
         assert_eq!(r.labels.len(), 4);
         assert_eq!(r.meta.format, FormatKind::JmeterCsv);
         assert_eq!(r.overall_hist.quantile(1.0), Some(8500.0));
+        // Schema 1 did not record when the last request finished, so old reports keep the upper bound.
+        assert_eq!(r.totals.max_end_ts, r.totals.max_ts + r.totals.max_elapsed);
     }
 
     #[test]
@@ -209,7 +297,7 @@ mod tests {
         bytes[4..6].copy_from_slice(&7u16.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();
         let err = load(&path).unwrap_err().to_string();
-        assert!(err.contains("schema version 7") && err.contains("up to 1"), "{err}");
+        assert!(err.contains("schema version 7") && err.contains("up to 2"), "{err}");
     }
 
     #[test]
@@ -237,7 +325,8 @@ mod tests {
             ("v1.rvl", b"RVL1".to_vec()),
             (
                 "v2.rvl",
-                [b"RVL2".as_slice(), &1u16.to_le_bytes(), &(payload.len() as u64).to_le_bytes()].concat(),
+                [b"RVL2".as_slice(), &SCHEMA_VERSION.to_le_bytes(), &(payload.len() as u64).to_le_bytes()]
+                    .concat(),
             ),
         ] {
             let path = dir.path().join(name);

@@ -226,6 +226,8 @@ pub struct Totals {
     pub min_ts: i64,
     pub max_ts: i64,
     pub max_elapsed: i64,
+    /// When the last request finished: `max(ts + elapsed)`.
+    pub max_end_ts: i64,
     pub n_success: u64,
     pub n_bytes: u64,
     pub n_sent: u64,
@@ -241,9 +243,11 @@ impl Totals {
         if self.rows == 0 {
             self.min_ts = o.min_ts;
             self.max_ts = o.max_ts;
+            self.max_end_ts = o.max_end_ts;
         } else if o.rows > 0 {
             self.min_ts = self.min_ts.min(o.min_ts);
             self.max_ts = self.max_ts.max(o.max_ts);
+            self.max_end_ts = self.max_end_ts.max(o.max_end_ts);
         }
         self.rows += o.rows;
         self.max_elapsed = self.max_elapsed.max(o.max_elapsed);
@@ -322,9 +326,11 @@ impl Rollup {
         if t.rows == 0 {
             t.min_ts = s.ts_ms;
             t.max_ts = s.ts_ms;
+            t.max_end_ts = s.ts_ms + el;
         } else {
             t.min_ts = t.min_ts.min(s.ts_ms);
             t.max_ts = t.max_ts.max(s.ts_ms);
+            t.max_end_ts = t.max_end_ts.max(s.ts_ms + el);
         }
         t.rows += 1;
         t.max_elapsed = t.max_elapsed.max(el);
@@ -660,9 +666,9 @@ impl Report {
         self.codes.get(id as usize).map_or("", String::as_str)
     }
 
-    /// Wall-clock span of the test in milliseconds (`max(ts) + max(elapsed) - min(ts)`).
+    /// Wall-clock span of the test in milliseconds (first request start to last request end).
     pub fn span_ms(&self) -> i64 {
-        (self.totals.max_ts + self.totals.max_elapsed - self.totals.min_ts).max(0)
+        (self.totals.max_end_ts - self.totals.min_ts).max(0)
     }
 }
 

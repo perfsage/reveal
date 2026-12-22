@@ -325,7 +325,7 @@ impl<'a> Ctx<'a> {
             sel = (0..r.labels.len()).collect();
         }
         let full_from = r.totals.min_ts;
-        let full_to = r.totals.max_ts + r.totals.max_elapsed + 1;
+        let full_to = r.totals.max_end_ts + 1;
         let from = q.from_ms.unwrap_or(full_from).max(full_from);
         let to = q.to_ms.unwrap_or(full_to).min(full_to).max(from + 1);
         let ranged = from > full_from || to < full_to;
@@ -427,7 +427,7 @@ impl<'a> Ctx<'a> {
             sel: self.sel.clone(),
             filtered: self.filtered,
             from: self.r.totals.min_ts,
-            to: self.r.totals.max_ts + self.r.totals.max_elapsed + 1,
+            to: self.r.totals.max_end_ts + 1,
             ranged: false,
         }
     }

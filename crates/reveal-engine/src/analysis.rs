@@ -195,7 +195,7 @@ pub fn detect_warmup(report: &Report) -> Window {
     if t.rows == 0 {
         return Window::default();
     }
-    let test_end_ms = t.max_ts + t.max_elapsed;
+    let test_end_ms = t.max_end_ts;
     let duration = test_end_ms - t.min_ts;
     let fallback = t.min_ts + (duration as f64 * 0.10) as i64;
     let (eff, buckets) = report.global.resample(5);
@@ -646,6 +646,17 @@ mod tests {
         assert_eq!(w.warmup_end_ms, T0 + 10_000 - (T0 + 10_000) % 5_000);
         assert_eq!(w.start_ms, T0 + 1_000);
         assert_eq!(w.test_end_ms, T0 + 10_000 + 39 * 250 + 10);
+    }
+
+    #[test]
+    fn the_test_ends_when_the_last_request_finishes() {
+        // A slow first request must not stretch the run: the last one starts at 100 s and takes 10 ms.
+        let mut rows: Vec<(i64, &str, i64, bool)> = vec![(T0, "slow", 60_000, true)];
+        rows.extend((1..=100).map(|i| (T0 + i * 1_000, "a", 10, true)));
+        let rep = report_of(&rows);
+        assert_eq!(detect_warmup(&rep).test_end_ms, T0 + 100_010);
+        assert!((overall(&rep).duration_s - 100.01).abs() < 1e-9);
+        assert!((overall(&rep).throughput_rps - 101.0 / 100.01).abs() < 1e-9);
     }
 
     #[test]

@@ -23,6 +23,9 @@ Version numbers follow [Semantic Versioning](https://semver.org/) and align with
 - Report bundles carry a schema version, so later releases can change the report layout without breaking stored ones.
 - Reading a bundle is size-limited, so a corrupt file fails with an error instead of exhausting memory.
 
+### Fixed
+- **Run duration and throughput** now end at the last request to finish. 2.0 used the last start plus the longest response time of the whole run, so one slow request could stretch the duration and understate throughput. Reports analysed by 2.0 keep their stored values; upload the file again to recompute them.
+
 ## [2.0.0] — 2026-12-20
 
 A ground-up rewrite in Rust. One process replaces FastAPI, Redis and the arq worker.
