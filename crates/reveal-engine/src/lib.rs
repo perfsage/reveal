@@ -8,6 +8,8 @@ pub mod gen;
 pub mod ingest;
 pub mod model;
 pub mod parse;
+pub mod project;
 pub mod rollup;
 pub mod run;
+pub mod slo;
 pub mod timeutil;

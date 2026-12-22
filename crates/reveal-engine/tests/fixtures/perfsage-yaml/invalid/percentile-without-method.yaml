@@ -1,0 +1,8 @@
+version: 0.1
+project: checkout
+slos:
+  - name: checkout-p95
+    label: POST /checkout
+    metric: p95
+    threshold: 800
+    comparison: lte

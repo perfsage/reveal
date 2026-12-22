@@ -1,0 +1,7 @@
+version: 0.1
+project: checkout
+integrations:
+  notify:
+    - kind: webhook
+      url_env: PERFSAGE_WEBHOOK_URL
+      url: https://hooks.example.com/services/T000/B000/not-a-real-token

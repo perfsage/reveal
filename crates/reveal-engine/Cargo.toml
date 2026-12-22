@@ -16,6 +16,8 @@ thiserror = "2"
 itoa = "1"
 quick-xml = "0.37"
 crossbeam-channel = "0.5"
+serde_yaml = "0.9"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

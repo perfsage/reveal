@@ -1,0 +1,6 @@
+version: 0.1
+project: checkout
+integrations:
+  notify:
+    - kind: slack
+      url_env: https://hooks.example.com/services/T000/B000/not-a-real-token
