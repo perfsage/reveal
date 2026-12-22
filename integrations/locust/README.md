@@ -60,7 +60,9 @@ locust -f locustfile.py --headless -u 50 -r 10 -t 10m -H https://shop.example \
   --reveal-url http://reveal.internal:8080 --reveal-environment staging
 ```
 
-Without `--reveal-url`, `--reveal-ingest-out` or `--signalpilot-url` the plugin does nothing.
+Without `--reveal-url`, `--reveal-ingest-out` or `--signalpilot-url` the plugin records nothing. (A distributed master without them only tells its workers that there is no run.)
+
+If you kept the old single-file `reveal_locust.py` next to your locustfile, delete it: Python imports it instead of the package, and Locust then rejects the `--reveal-*` options as unrecognized.
 
 ### Options
 
@@ -70,12 +72,12 @@ Every option can also be set with the environment variable next to it, or in a L
 |---|---|---|
 | `--reveal-url` | `REVEAL_URL` | Reveal base URL; enables live frames |
 | `--reveal-token` | `REVEAL_TOKEN` | Bearer token with the ingest scope. Prefer the environment variable so the token stays out of shell history |
-| `--reveal-ingest-out` | `REVEAL_INGEST_OUT` | Results file ending in `.ndjson`, `.ndjson.gz` or `.ndjson.zst`. `{run_id}` and `{producer}` are replaced |
+| `--reveal-ingest-out` | `REVEAL_INGEST_OUT` | Results file ending in `.ndjson`, `.ndjson.gz` or `.ndjson.zst`. `{run_id}` and `{producer}` (`0` for a local run, the worker id on workers) are replaced. Later tests of the same Locust process (web UI) without `{run_id}` get `.<run_id>` before the suffix instead of overwriting the first file |
 | `--reveal-project` | `REVEAL_PROJECT` | Run Context `project` (default: name of the current directory) |
 | `--reveal-scenario` | `REVEAL_SCENARIO` | Run Context `scenario` |
 | `--reveal-environment` | `REVEAL_ENVIRONMENT` | Run Context `environment.name` |
 | `--reveal-release` | `REVEAL_RELEASE` | Version of the system under test (`release.version`) |
-| `--reveal-run-id` | `REVEAL_RUN_ID` | `run_id` of the first test in this Locust process (default: a new ULID). Later tests started from the web UI get new ids |
+| `--reveal-run-id` | `REVEAL_RUN_ID` | `run_id` of the first test in this Locust process (default: a new ULID). Later tests started from the web UI get new ids. Reveal must not know the id yet: a reused id is refused, because Reveal would ignore the new frames as repeats |
 | `--reveal-tags` | `REVEAL_TAGS` | `key=value,key=value` |
 | `--reveal-spool-dir` | `REVEAL_SPOOL_DIR` | Where undelivered frames are kept (default: `$XDG_CACHE_HOME/reveal-locust/spool`, else `~/.cache/reveal-locust/spool`) |
 | `--reveal-drain-timeout` | `REVEAL_DRAIN_TIMEOUT` | Seconds to wait at the end of the test for Reveal to acknowledge every frame (default 30) |
@@ -93,9 +95,9 @@ Invalid options stop Locust before the test starts, with the option and the valu
 | Code | When |
 |---|---|
 | 1 | Reveal aborted the test (unless `--reveal-ignore-abort`). The reason is logged |
-| 2 | Live frames were not all delivered, a worker did not report back, records were dropped, or SignalPilot could not be notified. The log says which, and where undelivered frames are kept |
+| 2 | Live frames were not all delivered, Reveal already had the `run_id`, a worker left or did not report back, records were dropped, or SignalPilot could not be notified. The log says which, and where undelivered frames are kept |
 
-Otherwise Locust's own exit codes apply. Code 2 replaces Locust's `--exit-code-on-error` result, but an exit code that was already set (for example 1 after an abort) is kept.
+Otherwise Locust's own exit codes apply. Code 2 replaces Locust's `--exit-code-on-error` result, but an exit code that was already set (for example 1 after an abort) is kept. Stopping Locust with Ctrl-C or SIGTERM drains the live frames first (up to `--reveal-drain-timeout`), so these exit codes hold there too.
 
 ## What is recorded
 
@@ -118,13 +120,16 @@ Things to know:
 - The label is Locust's `name`, the same one in Locust's statistics. A `GET /cart` and a `POST /cart` with the same name end up in one label; give them different names if you want them apart.
 - `sb` (bytes sent), `tid`, `lat` (time to first byte) and `con` (connect time) are not written: Locust's request event does not carry them.
 - An NDJSON file starts with a header line `{"schema": "perfsage.ingest/0", "run": <Run Context>}`. The live API receives the Run Context when the run is created, and frames contain records only.
+- `release.git_sha`, `release.build` and the `ci` block come from the CI variables of the pipeline that runs Locust. When the locustfile lives in another repository than the system under test, that SHA is the test repository's; set `--reveal-release` to name the version under test.
 - Run Context `load_profile.declared_model` is `closed`: Locust users wait for each response before sending the next request. `executor` is `locust`, or `locust:LoadTestShape` when a shape class drives the test. `generator.plan_hash` covers the locustfiles Locust loaded, so two runs with the same hash ran the same code. Locust reports the files it loaded from version 2.31; with older versions the hash is left out and the log says so.
 
 ## Live frames
 
 When the test starts, the plugin creates the live run (`POST /api/live/runs` with the Run Context). Every second it posts the past second's records as one gzip NDJSON frame (`POST /api/live/runs/{id}/frames?seq=N&producer=P`), up to 5,000 records per frame. When the test stops, it waits up to `--reveal-drain-timeout` for the remaining frames, then finishes the run (`POST /api/live/runs/{id}/finish`) and logs the report id.
 
-Each frame is written to the spool directory before it is sent and deleted once Reveal acknowledges it. Frames keep their sequence number, so a frame that is sent twice is counted once. When Reveal is unreachable or answers 5xx, 408, 425 or 429, sending pauses with exponential backoff (0.25 s to 30 s; `Retry-After` up to 60 s is honoured) and resumes in order. Other errors, such as 401 for a wrong token, stop live delivery and are logged with the status and Reveal's message. The NDJSON file and the end-of-run table are unaffected.
+Each frame is written to the spool directory (and synced to disk) before it is sent, and deleted once Reveal acknowledges it. Frames keep their sequence number, so a frame that is sent twice is counted once. When Reveal is unreachable or answers 408, 425, 429, 500, 502, 503 or 504, sending pauses with exponential backoff (0.25 s to 30 s; a `Retry-After` header is honoured up to 60 s) and resumes in order. The start of an outage is logged once, with a reminder every minute. Other errors, such as 401 for a wrong token, stop live delivery and are logged at once with the status and Reveal's message. The NDJSON file and the end-of-run table are unaffected.
+
+If Reveal loses the live run (404) before it has acknowledged any frame, the run is created again. After that, the acknowledged frames cannot be resent, so live delivery stops with an error.
 
 If frames are still undelivered when the drain timeout expires, Locust exits with code 2 and logs the spool directory. Send them later with:
 
@@ -133,7 +138,9 @@ reveal-locust replay                     # every spool under the default directo
 reveal-locust replay /path/to/spool --reveal-url http://reveal.internal:8080
 ```
 
-`replay` uses the URL recorded in the spool unless you pass `--reveal-url` (or set `REVEAL_URL`), and `REVEAL_TOKEN` for the token. It creates the live run if it was never created, sends the frames in order, finishes the run, and deletes the spool once Reveal has everything. It exits with 1 and keeps the spool if anything is left.
+`replay` uses the URL recorded in the spool unless you pass `--reveal-url` (or set `REVEAL_URL`), and `REVEAL_TOKEN` for the token. It creates the live run if it was never created and sends each producer's frames in order. When the run's owner spool (the local runner's or the master's) is among the replayed spools, it then finishes the run, after every other producer's frames, and deletes the spools. It exits with 1 and keeps what is left if anything fails, and skips spools that a running Locust process is still using (they are locked; Windows has no such lock).
+
+Workers' spools are on the worker hosts. Replaying them alone delivers their frames but leaves the run open. Replay the master's spool afterwards to finish it, or pass `--finish` if the master's spool is gone.
 
 The spool holds at most 1 GiB per process and the in-memory buffer at most 64 MiB. Records beyond that are dropped and counted, and Locust exits with code 2.
 
@@ -154,7 +161,7 @@ locust -f locustfile.py --worker --master-host 10.0.0.5     # on each worker
 - The master builds the Run Context when the test starts, creates the live run and finishes it. Workers never create or finish runs.
 - The master sends the Run Context and its Reveal settings to each worker over Locust's own master/worker connection, the way Locust distributes its own options. That includes the Reveal token, so protect that connection as you would for Locust itself.
 - Each worker posts its own frames as a separate producer (`producer` is the Locust worker id) and writes `g` (worker id) and `u` (that worker's users) in every record. Frames do not go through the master.
-- When the test stops, the master asks each worker to deliver its remaining frames and waits for every connected worker to report back (up to the drain timeout plus 15 s) before it finishes the run. The end-of-run table on the master merges the workers' latency sketches.
+- When the test stops, the master asks each worker to deliver its remaining frames and waits for every connected worker to report back (up to the drain timeout plus 15 s). It finishes the run only when every worker delivered everything. Otherwise it keeps its own spool, exits with code 2, and the log says how to finish the run with `reveal-locust replay`. A worker that leaves during the test counts as not delivered. The end-of-run table on the master merges the workers' latency sketches.
 - Spool directories and NDJSON files are on the worker hosts. Without `{producer}` in `--reveal-ingest-out`, each worker inserts its id before the suffix: `results.ndjson.gz` becomes `results.<worker id>.ndjson.gz`.
 - If Reveal aborts the test on any worker, the master stops the whole test.
 - A worker that joins after the test started asks the master for the Run Context and then sends its records.
