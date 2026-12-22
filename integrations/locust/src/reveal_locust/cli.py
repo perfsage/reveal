@@ -1,4 +1,8 @@
-"""``reveal-locust replay``: send frames that a run left in its spool, then finish the live run."""
+"""``reveal-locust replay``: send frames that a run left in its spool, then finish the live run.
+
+A run is finished only when its owner's spool (the local runner's or the master's) is among the replayed
+spools, or with ``--finish``: workers' frames may still be on other hosts.
+"""
 
 from __future__ import annotations
 
@@ -15,50 +19,74 @@ from .publisher import LivePublisher, PublisherOptions
 from .spool import FrameSpool, find_spools
 
 
-def _replay(paths: list[Path], url: str | None, token: str | None, timeout_s: float) -> int:
-    spools = [FrameSpool.open(p) for p in paths]
-    by_run: dict[str, list[FrameSpool]] = defaultdict(list)
-    for s in spools:
-        by_run[s.run_id()].append(s)
-    failures = 0
-    for run_id, run_spools in sorted(by_run.items()):
-        base = url or run_spools[0].reveal_url()
-        client = RevealClient(base, token)
-        live_id: str | None = next((s.live_id() for s in run_spools if s.live_id()), None)
+def _replay_run(
+    run_id: str, spools: list[FrameSpool], url: str | None, token: str | None, timeout_s: float, force_finish: bool
+) -> bool:
+    """Sends every producer's frames, then finishes the run once and deletes the spools. True when done."""
+    busy = [s for s in spools if not s.acquire_lock()]
+    if busy:
+        for s in spools:
+            s.release_lock()
+        print(f"Run {run_id}: skipped, spool {busy[0].dir} is in use by a running process", file=sys.stderr)
+        return False
+    try:
+        client = RevealClient(url or spools[0].reveal_url(), token)
+        live_id = next((lid for s in spools if (lid := s.live_id())), None)
         try:
             if live_id is None:
-                live_id = client.create_run(run_spools[0].run_context())
-            for s in run_spools:
+                live_id = client.create_run(spools[0].run_context())
+            for s in spools:
                 if s.live_id() is None:
                     s.set_live_id(live_id)
         except ApiError as e:
             print(f"Run {run_id}: not delivered, creating the live run failed: {e}", file=sys.stderr)
-            failures += 1
-            continue
-        delivered = True
-        report_id: str | None = None
-        for s in run_spools:
+            return False
+        # owners last: no producer's frames may arrive after the run is finished
+        for s in sorted(spools, key=lambda sp: sp.owner()):
             pending = s.pending_frames()
-            pub = LivePublisher(client, s, PublisherOptions(honor_abort=False), on_abort=lambda reason: None)
+            pub = LivePublisher(client, s, PublisherOptions(honor_abort=False), on_abort=lambda reason: None,
+                                allow_existing_run=True)  # fmt: skip
             pub.start()
-            result = pub.finish(timeout_s)
-            if result.drained:
-                report_id = result.report_id or report_id
-                print(f"Run {run_id}, producer {s.producer()}: sent {pending} frames to {client.base_url}")
-            else:
-                delivered = False
+            result = pub.finish(timeout_s, finish_run=False)
+            if not result.drained:
                 print(f"Run {run_id}, producer {s.producer()}: not delivered ({result.error}); kept in {s.dir}",
                       file=sys.stderr)  # fmt: skip
-        if not delivered:
-            failures += 1
-            continue
+                return False
+            print(f"Run {run_id}, producer {s.producer()}: sent {pending} frames to {client.base_url}")
+        if not force_finish and not any(s.owner() for s in spools):
+            for s in spools:
+                s.delete_all()
+            print(f"Run {run_id}: frames delivered; the run stays open until you replay the owner's spool "
+                  "(on the master host) or run replay with --finish")  # fmt: skip
+            return True
         try:
-            report_id = client.finish(live_id) if report_id is None else report_id
+            report_id = client.finish(live_id)
         except ApiError as e:
-            print(f"Run {run_id}: frames sent but finishing live run {live_id} failed: {e}", file=sys.stderr)
-            failures += 1
-            continue
+            print(f"Run {run_id}: frames sent but finishing live run {live_id} failed: {e}; spools kept",
+                  file=sys.stderr)  # fmt: skip
+            return False
+        for s in spools:
+            s.delete_all()
         print(f"Run {run_id}: finished as report {report_id}")
+        return True
+    finally:
+        for s in spools:
+            s.release_lock()
+
+
+def _replay(paths: list[Path], url: str | None, token: str | None, timeout_s: float, force_finish: bool) -> int:
+    failures = 0
+    by_run: dict[str, list[FrameSpool]] = defaultdict(list)
+    for p in paths:
+        try:
+            spool = FrameSpool.open(p)
+            by_run[spool.run_id()].append(spool)
+        except (OSError, ValueError, KeyError) as e:
+            print(f"Spool {p}: skipped: {e}", file=sys.stderr)
+            failures += 1
+    for run_id, run_spools in sorted(by_run.items()):
+        if not _replay_run(run_id, run_spools, url, token, timeout_s, force_finish):
+            failures += 1
     return 1 if failures else 0
 
 
@@ -74,12 +102,14 @@ def main(argv: list[str] | None = None) -> int:
     replay.add_argument("--reveal-token", default=os.environ.get("REVEAL_TOKEN"),
                         help="Token with the ingest scope (default: REVEAL_TOKEN)")  # fmt: skip
     replay.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait per producer (default 60)")
+    replay.add_argument("--finish", action="store_true",
+                        help="Finish runs whose owner spool (local runner or master) is not replayed")  # fmt: skip
     args = parser.parse_args(argv)
     paths = find_spools(Path(args.path))
     if not paths:
         print(f"No reveal-locust spools under {args.path}")
         return 0
-    return _replay(paths, args.reveal_url, args.reveal_token, args.timeout)
+    return _replay(paths, args.reveal_url, args.reveal_token, args.timeout, args.finish)
 
 
 if __name__ == "__main__":

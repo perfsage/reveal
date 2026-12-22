@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import inspect
 import json
+import signal
 import socket
 import subprocess
 import sys
@@ -288,3 +289,121 @@ def test_load_test_shape_and_signalpilot_notification(tmp_path: Path, target: st
     assert len(fake.state.finished) == 1
     assert fake.records("0")
     assert json.dumps(started).find("ingest-token") == -1
+
+
+def test_sigterm_with_reveal_down_exits_2_and_keeps_the_spool(tmp_path: Path, target: str) -> None:
+    lf = tmp_path / "locustfile.py"
+    lf.write_text(LOCUSTFILE)
+    spool = tmp_path / "spool"
+    proc = subprocess.Popen(
+        [LOCUST, "-f", str(lf), "--headless", "-H", target, "-u", "2", "-r", "2", "-t", "60s",
+         "--exit-code-on-error", "0", "--reveal-url", f"http://127.0.0.1:{free_port()}",
+         "--reveal-spool-dir", str(spool), "--reveal-drain-timeout", "1"],
+        cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )  # fmt: skip
+    time.sleep(4)
+    proc.send_signal(signal.SIGTERM)
+    log = proc.communicate(timeout=60)[0]
+    assert proc.returncode == 2, log
+    assert "was not finished" in log
+    assert list(spool.rglob("frame-*.ndjson.gz"))
+
+
+def test_a_run_id_reveal_already_has_fails_the_test(tmp_path: Path, target: str, fake: FakeReveal) -> None:
+    from reveal_locust.client import RevealClient
+
+    RevealClient(fake.url, "ingest-token").create_run(
+        {"schema": "perfsage.run-context/1.0", "run_id": "01FIXED", "project": "e2e"}
+    )
+    lf = tmp_path / "locustfile.py"
+    lf.write_text(LOCUSTFILE)
+    proc = run_locust([*common(lf, target, fake, tmp_path), "-u", "2", "-r", "2", "-t", "3s",
+                       "--reveal-run-id", "01FIXED", "--reveal-drain-timeout", "3"], tmp_path)  # fmt: skip
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == 2, log
+    assert "already has a live run for run_id 01FIXED" in log
+    assert fake.state.frames == [] and fake.state.finished == []
+
+
+def start_workers(lf: Path, port: int, n: int, cwd: Path) -> list[subprocess.Popen[str]]:
+    cmd = [LOCUST, "-f", str(lf), "--worker", "--master-host", "127.0.0.1", "--master-port", str(port)]
+    return [subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for _ in range(n)]  # fmt: skip
+
+
+def stop_workers(workers: list[subprocess.Popen[str]]) -> list[str]:
+    logs = []
+    for w in workers:
+        try:
+            logs.append(w.communicate(timeout=60)[0])
+        finally:
+            if w.poll() is None:
+                w.kill()
+    return logs
+
+
+def master_args(port: int, n: int) -> list[str]:
+    return ["--master", "--expect-workers", str(n), "--master-bind-host", "127.0.0.1",
+            "--master-bind-port", str(port)]  # fmt: skip
+
+
+def test_a_worker_that_cannot_join_keeps_the_run_open(tmp_path: Path, target: str, fake: FakeReveal) -> None:
+    lf = tmp_path / "locustfile.py"
+    lf.write_text(LOCUSTFILE)
+    (tmp_path / "blocker").write_text("a file where the results directory should be")
+    port = free_port()
+    workers = start_workers(lf, port, 1, tmp_path)
+    try:
+        proc = run_locust([*common(lf, target, fake, tmp_path), *master_args(port, 1), "-u", "2", "-r", "2",
+                           "-t", "3s", "--reveal-ingest-out", str(tmp_path / "blocker" / "r.ndjson")],
+                          tmp_path)  # fmt: skip
+    finally:
+        worker_logs = stop_workers(workers)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == 2, log + "\n".join(worker_logs)
+    assert "did not deliver every frame" in log
+    assert fake.state.finished == []
+    assert "not finished" in log and "reveal-locust replay" in log
+    assert list((tmp_path / "spool").rglob("manifest.json"))
+    from reveal_locust.cli import main
+
+    assert main(["replay", str(tmp_path / "spool"), "--reveal-token", "ingest-token", "--timeout", "10"]) == 0
+    assert len(fake.state.finished) == 1
+
+
+def test_a_master_without_reveal_options_leaves_workers_alone(tmp_path: Path, target: str) -> None:
+    lf = tmp_path / "locustfile.py"
+    lf.write_text(LOCUSTFILE)
+    port = free_port()
+    workers = start_workers(lf, port, 1, tmp_path)
+    try:
+        proc = run_locust(["-f", str(lf), "--headless", "-H", target, "--exit-code-on-error", "0",
+                           *master_args(port, 1), "-u", "2", "-r", "2", "-t", "3s"], tmp_path)  # fmt: skip
+    finally:
+        worker_logs = stop_workers(workers)
+    log = proc.stdout + proc.stderr + "\n".join(worker_logs)
+    assert proc.returncode == 0, log
+    assert "Unknown message type" not in log and "reveal-locust" not in log
+
+
+def test_a_worker_that_leaves_does_not_stall_the_master(tmp_path: Path, target: str, fake: FakeReveal) -> None:
+    lf = tmp_path / "locustfile.py"
+    lf.write_text(LOCUSTFILE)
+    port = free_port()
+    workers = start_workers(lf, port, 2, tmp_path)
+    started = time.monotonic()
+    try:
+        master = subprocess.Popen(
+            [LOCUST, *common(lf, target, fake, tmp_path), *master_args(port, 2), "-u", "4", "-r", "4", "-t", "8s"],
+            cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )  # fmt: skip
+        time.sleep(4)
+        workers[0].kill()
+        log = master.communicate(timeout=90)[0]
+    finally:
+        stop_workers(workers)
+    elapsed = time.monotonic() - started
+    assert master.returncode == 2, log
+    assert elapsed < 25, log
+    assert "left during run" in log
+    assert fake.state.finished == []

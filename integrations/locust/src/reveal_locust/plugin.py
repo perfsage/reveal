@@ -21,6 +21,7 @@ import logging
 import os
 import socket
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -31,7 +32,7 @@ from typing import Any
 from locust import events as default_events
 from locust.env import Environment
 from locust.event import Events
-from locust.runners import MasterRunner, Runner, WorkerRunner
+from locust.runners import STATE_MISSING, MasterRunner, Runner, WorkerRunner
 from locust.util.timespan import parse_timespan
 
 from .client import ApiError, RevealClient, SignalPilotClient
@@ -234,15 +235,21 @@ def config_from_options(options: Any) -> Config:
     )
 
 
+def _before_suffix(path: str, part: str) -> str:
+    suffix = next(s for s in sorted(SUFFIXES, key=len, reverse=True) if path.endswith(s))
+    return f"{path[: -len(suffix)]}.{safe_name(part)}{suffix}"
+
+
 def ingest_path(template: str, run_id: str, producer: str | None) -> Path:
-    """Fills ``{run_id}``/``{producer}``; a worker without ``{producer}`` gets ``.<producer>`` before the suffix."""
+    """Fills ``{run_id}``/``{producer}`` (``producer`` None: the local runner, producer ``0``); a worker without
+    ``{producer}`` in the template gets ``.<producer>`` before the suffix."""
     path = template.replace("{run_id}", safe_name(run_id))
-    if producer is not None:
-        if "{producer}" in path:
-            path = path.replace("{producer}", safe_name(producer))
-        else:
-            suffix = next(s for s in sorted(SUFFIXES, key=len, reverse=True) if path.endswith(s))
-            path = f"{path[: -len(suffix)]}.{safe_name(producer)}{suffix}"
+    if producer is None:
+        path = path.replace("{producer}", LOCAL_PRODUCER)
+    elif "{producer}" in path:
+        path = path.replace("{producer}", safe_name(producer))
+    else:
+        path = _before_suffix(path, producer)
     return Path(path)
 
 
@@ -325,6 +332,7 @@ class _Run:
     rollup: Rollup = field(default_factory=Rollup)
     started: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     signalpilot_run: str | None = None
+    dropped_before_run: int = 0
 
 
 class RevealLocust:
@@ -353,12 +361,20 @@ class RevealLocust:
         self._workers: set[str] = set()
         self._done: dict[str, dict[str, Any]] = {}
         self._done_event = threading.Event()
+        self._expected: set[str] = set()
         self._abort_requested = False
+        self._stop_lock = threading.Lock()
+        self._ingest_used: set[Path] = set()
+        self._drains: dict[str, threading.Thread] = {}
+        self._done_payloads: dict[str, dict[str, Any]] = {}
+        self._join_error: str | None = None
+        self._unrecorded = 0
         self.last_result: PublishResult | None = None
 
         ev = environment.events
         ev.test_start.add_listener(self.on_test_start)  # type: ignore[no-untyped-call]
         ev.test_stop.add_listener(self.on_test_stop)  # type: ignore[no-untyped-call]
+        ev.quitting.add_listener(self.on_quitting)  # type: ignore[no-untyped-call]
         if self.role != "master":
             ev.request.add_listener(self.on_request)  # type: ignore[no-untyped-call]
         if self.role == "master":
@@ -375,6 +391,16 @@ class RevealLocust:
         if not isinstance(self.runner, MasterRunner):
             raise TypeError(f"reveal-locust: master-only step called on a {type(self.runner).__name__}")
         return self.runner
+
+    def _ingest_target(self, template: str, run_id: str, producer: str | None) -> Path:
+        path = ingest_path(template, run_id, producer)
+        if path in self._ingest_used and "{run_id}" not in template:
+            earlier = path
+            path = Path(_before_suffix(str(path), run_id))
+            logger.info("reveal-locust: %s holds an earlier test of this process; run %s is written to %s", earlier,
+                        run_id, path)  # fmt: skip
+        self._ingest_used.add(path)
+        return path
 
     def _producer_id(self) -> str:
         return str(getattr(self.runner, "client_id", None) or socket.gethostname())
@@ -418,9 +444,15 @@ class RevealLocust:
     def on_test_start(self, environment: Environment, **_: Any) -> None:
         if self.role == "worker":
             with self._lock:
-                if self._run is None:
-                    self._waiting_for_run = True
-                    self.runner.send_message(MSG_HELLO, {})
+                if self._run is not None:
+                    return
+                stale = len(self._pending) + self._pending_dropped
+                self._pending, self._pending_dropped = [], 0
+                self._join_error, self._unrecorded = None, 0
+                self._waiting_for_run = True
+            if stale:
+                self._fail(f"dropped {stale} records of an earlier test that never reached a run")
+            self.runner.send_message(MSG_HELLO, {})
             return
         if not self.config.active:
             return
@@ -429,14 +461,21 @@ class RevealLocust:
                    producer=LOCAL_PRODUCER if self.role == "local" else None)  # fmt: skip
         self._abort_requested = False
         if self.role == "local" and self.config.ingest_out:
-            run.writer = IngestWriter(ingest_path(self.config.ingest_out, run_id, None), ctx)
+            run.writer = IngestWriter(self._ingest_target(self.config.ingest_out, run_id, None), ctx)
         if self.role == "master":
             self._workers = set()
+            self._expected = set()
             self._done = {}
             self._done_event.clear()
         on_live = self._broadcast_live if self.role == "master" else None
         if self.config.reveal_url:
-            run.publisher = self._publisher(run, LOCAL_PRODUCER if self.role == "local" else MASTER_PRODUCER, on_live)
+            try:
+                run.publisher = self._publisher(run, LOCAL_PRODUCER if self.role == "local" else MASTER_PRODUCER,
+                                                on_live)  # fmt: skip
+            except BaseException:
+                if run.writer is not None:
+                    run.writer.close()
+                raise
         with self._lock:
             self._run = run
         logger.info("reveal-locust: run %s started (%s)%s%s", run_id, self.role,
@@ -468,6 +507,8 @@ class RevealLocust:
     ) -> None:
         run = self._run
         if run is None and not self._waiting_for_run:
+            if self._join_error is not None:
+                self._unrecorded += 1
             return
         users = getattr(self.runner, "user_count", None)
         rec = record_from_locust(
@@ -503,46 +544,70 @@ class RevealLocust:
         if self.role == "worker":
             self._finish_worker()
             return
-        with self._lock:
-            run = self._run
-            self._run = None
-        if run is None:
+        self._stop_run()
+
+    def on_quitting(self, environment: Environment, **_: Any) -> None:
+        """Locust reads its exit code right after ``quitting`` and fires ``test_stop`` only later, so a test
+        that is still running (Ctrl-C, SIGTERM) is stopped and drained here."""
+        if self.role == "worker":
+            self._finish_worker()
+            for t in list(self._drains.values()):
+                t.join()
             return
-        summaries = self._collect_workers(run) if self.role == "master" else run.rollup.summary()
-        error: str | None = None
-        if run.publisher is not None:
-            result = run.publisher.finish(run.config.drain_timeout_s)
-            self.last_result = result
+        self._stop_run()
+
+    def _stop_run(self) -> None:
+        ended = datetime.now(timezone.utc)
+        with self._stop_lock:  # a quitting that interrupts a draining test_stop waits for it
+            with self._lock:
+                run = self._run
+                self._run = None
+            if run is None:
+                return
             if self.role == "master":
-                frames = sum(int(d.get("frames", 0)) for d in self._done.values())
-                records = sum(int(d.get("records", 0)) for d in self._done.values())
-                source = f"from {len(self._done)} worker(s)"
+                summaries, workers_ok = self._collect_workers(run)
             else:
-                frames, records, source = result.stats.frames_sent, result.stats.records_spooled, "from this process"
-            if result.drained:
-                logger.info("reveal-locust: run %s finished in Reveal as report %s (%d frames, %d records %s)",
-                            run.run_id, result.report_id, frames, records, source)  # fmt: skip
-            else:
-                error = (f"Reveal live run {run.run_id} was not finished: {result.error}. Frames are kept in "
-                         f"{result.spool_dir}; send them with: reveal-locust replay {result.spool_dir}")  # fmt: skip
-            if result.stats.records_dropped:
-                self._fail(f"{result.stats.records_dropped} records of run {run.run_id} were dropped (buffer or "
-                           "spool full)")  # fmt: skip
-        if run.writer is not None:
-            run.writer.close()
-            logger.info("reveal-locust: wrote %d records to %s", run.writer.records, run.writer.path)
-        if summaries:
-            logger.info("%s", format_summary(summaries))
-        if run.signalpilot_run is not None and self.config.signalpilot_url:
-            sp = SignalPilotClient(self.config.signalpilot_url, self.config.signalpilot_token)
-            try:
-                analysis = sp.end(run.signalpilot_run, datetime.now(timezone.utc))
-            except ApiError as e:
-                self._fail(f"SignalPilot was not told that run {run.run_id} ended: {e}")
-            else:
-                logger.info("reveal-locust: SignalPilot analysis %s started for run %s", analysis, run.run_id)
-        if error is not None:
-            self._fail(error)
+                summaries, workers_ok = run.rollup.summary(), True
+            error: str | None = None
+            if run.publisher is not None:
+                result = run.publisher.finish(run.config.drain_timeout_s, finish_run=workers_ok)
+                self.last_result = result
+                if self.role == "master":
+                    frames = sum(int(d.get("frames", 0)) for d in self._done.values())
+                    records = sum(int(d.get("records", 0)) for d in self._done.values())
+                    source = f"from {len(self._done)} worker(s)"
+                else:
+                    frames, records = result.stats.frames_sent, result.stats.records_spooled
+                    source = "from this process"
+                if not result.drained:
+                    kept = result.spool_dir
+                    error = (f"Reveal live run {run.run_id} was not finished: {result.error}. Frames are kept in "
+                             f"{kept}; send them with: reveal-locust replay {kept}")  # fmt: skip
+                elif not workers_ok:
+                    error = (f"Reveal live run {run.run_id} was not finished because not every worker delivered its "
+                             "frames. Send the workers' spools with reveal-locust replay on their hosts, then finish "
+                             f"the run with: reveal-locust replay {result.spool_dir}")  # fmt: skip
+                else:
+                    logger.info("reveal-locust: run %s finished in Reveal as report %s (%d frames, %d records %s)",
+                                run.run_id, result.report_id, frames, records, source)  # fmt: skip
+                if result.stats.records_dropped:
+                    self._fail(f"{result.stats.records_dropped} records of run {run.run_id} were dropped (buffer or "
+                               "spool full)")  # fmt: skip
+            if run.writer is not None:
+                run.writer.close()
+                logger.info("reveal-locust: wrote %d records to %s", run.writer.records, run.writer.path)
+            if summaries:
+                logger.info("%s", format_summary(summaries))
+            if run.signalpilot_run is not None and self.config.signalpilot_url:
+                sp = SignalPilotClient(self.config.signalpilot_url, self.config.signalpilot_token)
+                try:
+                    analysis = sp.end(run.signalpilot_run, ended)
+                except ApiError as e:
+                    self._fail(f"SignalPilot was not told that run {run.run_id} ended: {e}")
+                else:
+                    logger.info("reveal-locust: SignalPilot analysis %s started for run %s", analysis, run.run_id)
+            if error is not None:
+                self._fail(error)
 
     def _fail(self, message: str) -> None:
         """Logs an integration failure and makes Locust exit with code 2 (unless an exit code is already set)."""
@@ -603,37 +668,56 @@ class RevealLocust:
         if run is not None and data.get("run_id") not in (None, run.run_id):
             return
         self._done[str(msg.node_id)] = data
-        if self._workers and self._workers <= set(self._done):
-            self._done_event.set()
+        self._done_event.set()
 
-    def _collect_workers(self, run: _Run) -> list[LabelSummary]:
-        connected = {str(c.id) for c in self._master().clients.all}
-        expected = {w for w in self._workers if w in connected}
+    def _connected(self) -> set[str]:
+        return {str(c.id) for c in self._master().clients.all if c.state != STATE_MISSING}
+
+    def _collect_workers(self, run: _Run) -> tuple[list[LabelSummary], bool]:
+        """Asks every connected worker to deliver its frames and waits for their reports. The second value is
+        whether every worker of the run delivered everything, so the run can be finished."""
+        expected = self._workers & self._connected()
+        self._expected = set(expected)
         for client_id in sorted(expected):
             self.runner.send_message(MSG_FLUSH, {"run_id": run.run_id}, client_id=client_id)
         wait_s = run.config.drain_timeout_s + MASTER_WAIT_MARGIN_S
-        if expected and not expected <= set(self._done):
-            self._done_event.wait(wait_s)
-        missing = sorted(expected - set(self._done))
-        if missing:
-            self._fail(f"no flush report from worker(s) {', '.join(missing)} within {wait_s:.0f} s; their frames may "
-                       f"arrive after run {run.run_id} is finished")  # fmt: skip
+        deadline = time.monotonic() + wait_s
+        while (waiting := (expected & self._connected()) - set(self._done)) and time.monotonic() < deadline:
+            self._done_event.wait(min(0.5, max(0.0, deadline - time.monotonic())))
+            self._done_event.clear()
+        ok = True
+        left = sorted(self._workers - set(self._done) - (expected & self._connected()))
+        if left:
+            ok = False
+            self._fail(f"worker(s) {', '.join(left)} left during run {run.run_id} without reporting; their frames "
+                       "may be missing")  # fmt: skip
+        if waiting:
+            ok = False
+            self._fail(f"no flush report from worker(s) {', '.join(sorted(waiting))} within {wait_s:.0f} s")
         merged: dict[str, LabelSummary] = {}
         for client_id, data in sorted(self._done.items()):
             if not data.get("drained", False):
-                self._fail(f"worker {client_id} did not deliver every frame of run {run.run_id}: {data.get('error')}; "
-                           f"they are kept in {data.get('spool_dir')} on that worker")  # fmt: skip
+                ok = False
+                self._fail(f"worker {client_id} did not deliver every frame of run {run.run_id}: {data.get('error')}"
+                           + (f"; they are kept in {data['spool_dir']} on that worker" if data.get("spool_dir")
+                              else ""))  # fmt: skip
+            if int(data.get("dropped", 0)):
+                self._fail(f"worker {client_id} dropped {int(data['dropped'])} records of run {run.run_id}")
             for doc in data.get("summary", []):
                 s = LabelSummary.from_json(doc)
                 if s.label in merged:
                     merged[s.label].merge(s)
                 else:
                     merged[s.label] = s
-        return [merged[k] for k in sorted(merged)]
+        return [merged[k] for k in sorted(merged)], ok
 
     # -- worker ------------------------------------------------------------------------------
     def _on_run(self, environment: Environment, msg: Any, **_: Any) -> None:
         data = msg.data or {}
+        if data.get("inactive"):  # the master has no reveal-locust options
+            with self._lock:
+                self._pending, self._pending_dropped, self._waiting_for_run = [], 0, False
+            return
         ctx = data.get("run_context")
         if not isinstance(ctx, dict) or not ctx.get("run_id"):
             raise ValueError(f"reveal-locust: run message from the master has no Run Context: {str(data)[:200]}")
@@ -646,24 +730,44 @@ class RevealLocust:
                 return
             self._finish_worker()
         producer = self._producer_id()
-        cfg = Config.from_message(data.get("config") or {}, project=str(ctx.get("project")))
-        run = _Run(run_id=str(ctx["run_id"]), run_context=ctx, config=cfg, producer=producer)
-        if cfg.ingest_out:
-            run.writer = IngestWriter(ingest_path(cfg.ingest_out, run.run_id, producer), ctx)
-        if cfg.reveal_url:
-            run.publisher = self._publisher(run, producer, None)
-            if data.get("live_id"):
-                run.publisher.set_live_id(str(data["live_id"]))
+        run_id = str(ctx["run_id"])
+        try:
+            run = self._join(ctx, data, producer)
+        except Exception as e:
+            message = f"worker {producer} could not join run {run_id}: {type(e).__name__}: {e}"
+            logger.error("reveal-locust: %s", message)
+            with self._lock:
+                self._join_error = message
+                self._unrecorded += len(self._pending) + self._pending_dropped
+                self._pending, self._pending_dropped, self._waiting_for_run = [], 0, False
+            return
         with self._lock:
             pending, self._pending = self._pending, []
-            dropped, self._pending_dropped = self._pending_dropped, 0
+            run.dropped_before_run, self._pending_dropped = self._pending_dropped, 0
             self._waiting_for_run = False
             self._run = run
         for rec in pending:
             self._record(run, _with_generator(rec, producer))
-        if dropped:
-            self._fail(f"dropped {dropped} records seen before the master sent run {run.run_id}")
+        if run.dropped_before_run:
+            logger.error("reveal-locust: dropped %d records seen before the master sent run %s",
+                         run.dropped_before_run, run.run_id)  # fmt: skip
         logger.info("reveal-locust: worker %s joined run %s", producer, run.run_id)
+
+    def _join(self, ctx: dict[str, Any], data: Mapping[str, Any], producer: str) -> _Run:
+        cfg = Config.from_message(data.get("config") or {}, project=str(ctx.get("project")))
+        run = _Run(run_id=str(ctx["run_id"]), run_context=ctx, config=cfg, producer=producer)
+        if cfg.ingest_out:
+            run.writer = IngestWriter(self._ingest_target(cfg.ingest_out, run.run_id, producer), ctx)
+        try:
+            if cfg.reveal_url:
+                run.publisher = self._publisher(run, producer, None)
+                if data.get("live_id"):
+                    run.publisher.set_live_id(str(data["live_id"]))
+        except BaseException:
+            if run.writer is not None:
+                run.writer.close()
+            raise
+        return run
 
     def _on_live(self, environment: Environment, msg: Any, **_: Any) -> None:
         data = msg.data or {}
@@ -672,38 +776,62 @@ class RevealLocust:
             run.publisher.set_live_id(str(data["live_id"]))
 
     def _finish_worker(self) -> None:
+        """Hands the current run to a draining thread, so Locust's message loop (heartbeats) keeps running."""
         with self._lock:
             run = self._run
             self._run = None
             self._waiting_for_run = False
         if run is None:
             return
+        t = threading.Thread(target=self._drain_worker, args=(run,), name="reveal-locust-drain", daemon=True)
+        self._drains[run.run_id] = t
+        t.start()
+
+    def _drain_worker(self, run: _Run) -> None:
         payload: dict[str, Any] = {"run_id": run.run_id, "producer": run.producer, "drained": True, "error": None,
-                                   "records": 0, "frames": 0}  # fmt: skip
+                                   "records": 0, "frames": 0, "dropped": run.dropped_before_run}  # fmt: skip
         if run.publisher is not None:
             result = run.publisher.finish(run.config.drain_timeout_s)
             self.last_result = result
             payload.update(drained=result.drained, error=result.error, records=result.stats.records_spooled,
                            frames=result.stats.frames_sent,
+                           dropped=run.dropped_before_run + result.stats.records_dropped,
                            spool_dir=str(result.spool_dir) if result.spool_dir else None)  # fmt: skip
             if not result.drained:
                 logger.error("reveal-locust: worker %s kept undelivered frames of run %s in %s: %s", run.producer,
                              run.run_id, result.spool_dir, result.error)  # fmt: skip
+            if result.stats.records_dropped:
+                logger.error("reveal-locust: worker %s dropped %d records of run %s (buffer or spool full)",
+                             run.producer, result.stats.records_dropped, run.run_id)  # fmt: skip
         if run.writer is not None:
             run.writer.close()
             logger.info("reveal-locust: wrote %d records to %s", run.writer.records, run.writer.path)
         payload["summary"] = [s.to_json() for s in run.rollup.summary()]
-        self._last_done = payload
+        self._done_payloads[run.run_id] = payload
 
     def _on_flush(self, environment: Environment, msg: Any, **_: Any) -> None:
+        run_id = str((msg.data or {}).get("run_id"))
         self.runner.stop()  # fires test_stop (and so _finish_worker) if users are still running
         self._finish_worker()
-        data = msg.data or {}
-        done = self._last_done
-        if done is None or done.get("run_id") != data.get("run_id"):
-            done = {"run_id": data.get("run_id"), "producer": self._producer_id(), "drained": True, "error": None,
-                    "records": 0, "frames": 0, "summary": []}  # fmt: skip
-        self.runner.send_message(MSG_DONE, done)
+        threading.Thread(target=self._report_done, args=(run_id,), name="reveal-locust-report", daemon=True).start()
+
+    def _report_done(self, run_id: str) -> None:
+        drain = self._drains.pop(run_id, None)
+        if drain is not None:
+            drain.join()
+        payload = self._done_payloads.pop(run_id, None)
+        if payload is None:  # this worker never had the run
+            with self._lock:
+                lost = len(self._pending) + self._pending_dropped + self._unrecorded
+                self._pending, self._pending_dropped, self._unrecorded = [], 0, 0
+                self._waiting_for_run = False
+                error = self._join_error or (
+                    f"{lost} records were recorded before run {run_id} reached this worker" if lost else None
+                )
+                self._join_error = None
+            payload = {"run_id": run_id, "producer": self._producer_id(), "drained": error is None, "error": error,
+                       "records": 0, "frames": 0, "dropped": lost, "summary": []}  # fmt: skip
+        self.runner.send_message(MSG_DONE, payload)
 
 
 def _with_generator(rec: IngestRecord, producer: str | None) -> IngestRecord:
@@ -714,6 +842,15 @@ def _with_generator(rec: IngestRecord, producer: str | None) -> IngestRecord:
 
 
 _registered: set[int] = set()
+
+
+def _answer_inactive(master: MasterRunner) -> None:
+    """Workers import reveal_locust too and ask for the run; tell them there is none."""
+
+    def on_hello(environment: Environment, msg: Any, **_: Any) -> None:
+        master.send_message(MSG_RUN, {"inactive": True}, client_id=msg.node_id)
+
+    master.register_message(MSG_HELLO, on_hello)
 
 
 def register(events: Events | None = None) -> None:
@@ -733,7 +870,11 @@ def register(events: Events | None = None) -> None:
             config = config_from_options(environment.parsed_options)
         except ConfigError as e:
             raise SystemExit(f"reveal-locust: {e}") from e
-        if not config.active and not isinstance(environment.runner, WorkerRunner):
+        runner = environment.runner
+        if not config.active and isinstance(runner, MasterRunner):
+            _answer_inactive(runner)
+            return
+        if not config.active and not isinstance(runner, WorkerRunner):
             return
         RevealLocust(environment, config)
 

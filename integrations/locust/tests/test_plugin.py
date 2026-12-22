@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -8,9 +10,11 @@ from locust import HttpUser, LoadTestShape, constant, task
 from locust.argument_parser import get_empty_argument_parser, setup_parser_arguments
 from locust.env import Environment
 
+from fake_reveal import FakeReveal
 from reveal_locust.plugin import (
     Config,
     ConfigError,
+    RevealLocust,
     add_arguments,
     config_from_options,
     default_spool_dir,
@@ -98,6 +102,7 @@ def test_ingest_path_placeholders_and_worker_suffix() -> None:
     assert ingest_path("out/{run_id}.ndjson.gz", "01R", None) == Path("out/01R.ndjson.gz")
     assert ingest_path("out/r.ndjson.zst", "01R", "host_ab:1") == Path("out/r.host_ab_1.ndjson.zst")
     assert ingest_path("out/{producer}-{run_id}.ndjson", "01R", "w1") == Path("out/w1-01R.ndjson")
+    assert ingest_path("out/{producer}.ndjson", "01R", None) == Path("out/0.ndjson")
 
 
 class WebsiteUser(HttpUser):
@@ -167,3 +172,60 @@ def test_format_summary_lists_sketch_percentiles() -> None:
     assert "p95" in text and "p99" in text
     assert "503" in text
     assert "0.5 %" in text
+
+
+def local_env(args: list[str]) -> tuple[Environment, Config]:
+    parser = get_empty_argument_parser()
+    setup_parser_arguments(parser)
+    add_arguments(parser)
+    opts = parser.parse_args(["--headless", *args])
+    env = Environment(user_classes=[WebsiteUser], host="http://127.0.0.1:1", parsed_options=opts)
+    env.create_local_runner()
+    return env, config_from_options(opts)
+
+
+def fire_request(env: Environment) -> None:
+    env.events.request.fire(request_type="GET", name="/", response_time=5, response_length=2, response=None,
+                            context={}, exception=None, start_time=time.time())  # fmt: skip
+
+
+def test_each_test_in_a_process_gets_its_own_results_file(tmp_path: Path) -> None:
+    env, cfg = local_env(["--reveal-ingest-out", str(tmp_path / "r.ndjson")])
+    RevealLocust(env, cfg)
+    for _ in range(2):
+        env.events.test_start.fire(environment=env)
+        fire_request(env)
+        env.events.test_stop.fire(environment=env)
+    files = sorted(tmp_path.glob("r*.ndjson"))
+    assert len(files) == 2 and tmp_path / "r.ndjson" in files
+    assert all(len(f.read_text().splitlines()) == 2 for f in files)
+
+
+def test_quitting_drains_the_run_before_locust_reads_the_exit_code(tmp_path: Path) -> None:
+    env, cfg = local_env(["--reveal-url", "http://127.0.0.1:9", "--reveal-drain-timeout", "0.5",
+                          "--reveal-spool-dir", str(tmp_path / "spool")])  # fmt: skip
+    RevealLocust(env, cfg)
+    env.events.test_start.fire(environment=env)
+    fire_request(env)
+    env.events.quitting.fire(environment=env)
+    assert env.process_exit_code == 2
+    assert list((tmp_path / "spool").rglob("frame-*"))
+
+
+def test_signalpilot_end_is_when_the_load_stopped_not_after_the_drain(tmp_path: Path) -> None:
+    fake = FakeReveal().start()
+    try:
+        env, cfg = local_env(["--reveal-url", "http://127.0.0.1:9", "--reveal-drain-timeout", "1.5",
+                              "--reveal-spool-dir", str(tmp_path / "spool"), "--signalpilot-url", fake.url,
+                              "--signalpilot-namespace", "shop"])  # fmt: skip
+        RevealLocust(env, cfg)
+        env.events.test_start.fire(environment=env)
+        stopped = datetime.now(timezone.utc)
+        env.events.test_stop.fire(environment=env)
+        ((_, body),) = fake.state.loadtest_ended
+        assert body is not None
+        end = datetime.fromisoformat(str(body["end"]).replace("Z", "+00:00"))
+        assert end - stopped < timedelta(seconds=0.5)
+        assert env.process_exit_code == 2
+    finally:
+        fake.stop()
