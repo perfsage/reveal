@@ -111,3 +111,19 @@ def test_locust_outage_then_replay_end_to_end(tmp_path: Path, fake: FakeReveal) 
     assert len(fake.state.created) == 1 and len(fake.state.finished) == 1
     assert not list(spool.rglob("frame-*"))
     assert not fake.state.errors
+
+
+def test_version_matches_the_package_metadata(capsys: pytest.CaptureFixture[str]) -> None:
+    import re
+    from importlib.metadata import version
+
+    from reveal_locust import __version__
+
+    pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text()
+    declared = re.search(r'^version = "([^"]+)"$', pyproject, re.MULTILINE)
+    assert declared is not None
+    assert __version__ == declared.group(1) == version("reveal-locust")
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"reveal-locust {__version__}"

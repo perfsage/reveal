@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -120,8 +121,8 @@ def test_locust_settings_from_a_local_environment(tmp_path: Path) -> None:
     setup_parser_arguments(parser)
     add_arguments(parser)
     opts = parser.parse_args(["-f", str(lf), "-u", "20", "-r", "4", "-t", "90s", "-H", "http://sut:8080"])
-    env = Environment(user_classes=[WebsiteUser], host="http://sut:8080", parsed_options=opts,
-                      parsed_locustfiles=[str(lf)])  # fmt: skip
+    env = Environment(user_classes=[WebsiteUser], host="http://sut:8080", parsed_options=opts)
+    env.parsed_locustfiles = [str(lf)]  # Locust >= 2.31 sets this from -f
     env.create_local_runner()
     s = locust_settings(env)
     assert s.host == "http://sut:8080"
@@ -130,6 +131,16 @@ def test_locust_settings_from_a_local_environment(tmp_path: Path) -> None:
     assert s.user_classes == ["WebsiteUser"]
     assert s.plan_hash is not None and s.plan_hash.startswith("sha256:")
     assert s.generator_hosts and s.generator_hosts[0]["id"]
+
+
+def test_no_plan_hash_when_locust_does_not_report_its_locustfiles(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="reveal_locust")
+    env = Environment(user_classes=[WebsiteUser], host="http://sut:8080")
+    if hasattr(env, "parsed_locustfiles"):
+        del env.parsed_locustfiles  # as on Locust < 2.31
+    env.create_local_runner()
+    assert locust_settings(env).plan_hash is None
+    assert "does not report which locustfiles it loaded (2.31 and later do)" in caplog.text
 
 
 def test_locust_settings_name_the_shape_class() -> None:

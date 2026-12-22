@@ -118,7 +118,7 @@ Things to know:
 - The label is Locust's `name`, the same one in Locust's statistics. A `GET /cart` and a `POST /cart` with the same name end up in one label; give them different names if you want them apart.
 - `sb` (bytes sent), `tid`, `lat` (time to first byte) and `con` (connect time) are not written: Locust's request event does not carry them.
 - An NDJSON file starts with a header line `{"schema": "perfsage.ingest/0", "run": <Run Context>}`. The live API receives the Run Context when the run is created, and frames contain records only.
-- Run Context `load_profile.declared_model` is `closed`: Locust users wait for each response before sending the next request. `executor` is `locust`, or `locust:LoadTestShape` when a shape class drives the test. `generator.plan_hash` covers the locustfiles Locust loaded, so two runs with the same hash ran the same code.
+- Run Context `load_profile.declared_model` is `closed`: Locust users wait for each response before sending the next request. `executor` is `locust`, or `locust:LoadTestShape` when a shape class drives the test. `generator.plan_hash` covers the locustfiles Locust loaded, so two runs with the same hash ran the same code. Locust reports the files it loaded from version 2.31; with older versions the hash is left out and the log says so.
 
 ## Live frames
 

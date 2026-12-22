@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import socket
 import subprocess
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from locust.env import Environment
 
 from fake_reveal import FakeReveal
 from helpers import assert_ingest_lines, assert_valid
@@ -134,10 +136,13 @@ def test_local_run_writes_ndjson_and_streams_frames(tmp_path: Path, target: str,
     run = header["run"]
     assert_valid("run-context/1.0", run)
     assert run["generator"]["tool"] == "locust"
-    assert (
-        run["generator"]["plan_hash"]
-        == "sha256:" + hashlib.sha256(b"locustfile.py\0" + lf.read_bytes() + b"\0").hexdigest()
-    )
+    if "parsed_locustfiles" in inspect.signature(Environment.__init__).parameters:  # Locust >= 2.31
+        assert (
+            run["generator"]["plan_hash"]
+            == "sha256:" + hashlib.sha256(b"locustfile.py\0" + lf.read_bytes() + b"\0").hexdigest()
+        )
+    else:
+        assert "plan_hash" not in run["generator"]
     assert run["load_profile"]["target_users"] == 5
     assert run["load_profile"]["spawn_rate"] == 5
     assert run["load_profile"]["run_time_s"] == 5

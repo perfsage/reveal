@@ -24,14 +24,15 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-import locust
 from locust import events as default_events
 from locust.env import Environment
 from locust.event import Events
 from locust.runners import MasterRunner, Runner, WorkerRunner
+from locust.util.timespan import parse_timespan
 
 from .client import ApiError, RevealClient, SignalPilotClient
 from .ingest import SUFFIXES, IngestRecord, IngestWriter, record_from_locust
@@ -56,6 +57,8 @@ MSG_HELLO = "reveal_locust_hello"  # worker -> master: {} (joined after test sta
 MSG_FLUSH = "reveal_locust_flush"  # master -> worker: {run_id}
 MSG_DONE = "reveal_locust_done"  # worker -> master: {run_id, producer, drained, error, ...}
 MSG_ABORT = "reveal_locust_abort"  # worker -> master: {run_id, producer, reason}
+
+_parse_timespan: Callable[[str], int] = parse_timespan  # untyped in older Locust releases
 
 LOCAL_PRODUCER = "0"
 MASTER_PRODUCER = "master"
@@ -259,10 +262,17 @@ def locust_settings(environment: Environment) -> LocustSettings:
         raw_rate = _opt(options, "spawn_rate")
         spawn_rate = float(raw_rate) if isinstance(raw_rate, (int, float)) else None
     run_time = _opt(options, "run_time")
-    paths = getattr(environment, "parsed_locustfiles", None)
+    if isinstance(run_time, str):  # Locust 2.20 leaves "-t 90s" as text until main() converts it
+        run_time = _parse_timespan(run_time) if run_time.strip() else None
+    paths: list[str] | None = None
+    if hasattr(environment, "parsed_locustfiles"):
+        paths = environment.parsed_locustfiles
+    else:
+        logger.info("reveal-locust: Locust %s does not report which locustfiles it loaded (2.31 and later do), so "
+                    "the Run Context has no generator.plan_hash", version("locust"))  # fmt: skip
     hosts = [{"id": str(c.id)} for c in runner.clients.all] if isinstance(runner, MasterRunner) else [local_host()]
     return LocustSettings(
-        locust_version=str(locust.__version__),
+        locust_version=version("locust"),
         host=environment.host or None,
         users=users,
         spawn_rate=float(spawn_rate) if spawn_rate is not None else None,
