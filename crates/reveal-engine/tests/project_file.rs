@@ -86,25 +86,51 @@ fn unknown_keys_are_reported_except_extensions() {
 }
 
 #[test]
-fn secrets_must_be_named_by_environment_variable() {
+fn secret_looking_values_are_warned_about_since_the_contract_allows_them() {
     for (yaml, at, needle) in [
         ("integrations:\n  reveal:\n    url: https://r\n    token: rvl_abc_def\n", "integrations.reveal.token", "token_env"),
         ("environments:\n  - name: e\n    version_probe:\n      url: https://x/info\n      json_path: v\n      password: hunter2\n", "environments[0].version_probe.password", "environment variable"),
         ("environments:\n  - name: e\n    base_url: https://user:pw@shop.example.com\n", "environments[0].base_url", "credentials"),
         ("integrations:\n  reveal:\n    url: https://r/?access_token=abc\n", "integrations.reveal.url", "credentials"),
-        ("integrations:\n  reveal:\n    url: https://r\n    token_env: rvl_abc_def-1\n", "integrations.reveal.token_env", "environment variable name"),
         ("x_extra:\n  api_key: k\n", "x_extra.api_key", "environment variable"),
+        ("environments:\n  - name: e\n    k8s:\n      namespace: shop\n      secret: shop-tls\n", "environments[0].k8s.secret", "environment variable"),
+        ("x_jira:\n  issue_token: abc\n", "x_jira.issue_token", "environment variable"),
+        ("x_jira:\n  issue_token_env: not a name\n", "x_jira.issue_token_env", "environment variable name"),
     ] {
         let text = format!("version: \"0.1\"\nproject: p\n{yaml}");
-        let e = project::parse(&text).expect_err(yaml);
-        assert_eq!(e.path, at, "{e}");
-        assert!(e.to_string().contains(needle), "{e}");
+        let p = project::parse(&text).unwrap_or_else(|e| panic!("{yaml}: {e}"));
+        let w = p.warnings.join("\n");
+        assert!(w.contains(&format!("{at}: ")) && w.contains(needle), "{yaml}: {w}");
     }
+    assert!(project::parse("version: 0.1\nproject: p\n").unwrap().warnings.is_empty());
+}
+
+#[test]
+fn token_env_must_be_a_plain_variable_and_never_a_ci_credential() {
     let ok = project::parse(
         "version: 0.1\nproject: p\nintegrations:\n  reveal:\n    url: https://r\n    token_env: CI_REVEAL_TOKEN\n",
     )
     .unwrap();
     assert_eq!(ok.reveal.unwrap().token_env.as_deref(), Some("CI_REVEAL_TOKEN"));
+    let reveal = |v: &str| format!("integrations:\n  reveal:\n    url: https://r\n    token_env: {v}\n");
+    let probe = |v: &str| {
+        format!("environments:\n  - name: e\n    version_probe:\n      url: https://x\n      json_path: v\n      token_env: {v}\n")
+    };
+    for (yaml, at, needle) in [
+        (reveal("rvl_abc_def-1"), "integrations.reveal.token_env", "environment variable name"),
+        (reveal("GITHUB_TOKEN"), "integrations.reveal.token_env", "GITHUB_TOKEN"),
+        (reveal("gh_token"), "integrations.reveal.token_env", "CI"),
+        (probe("GITHUB_TOKEN"), "environments[0].version_probe.token_env", "CI"),
+        (probe("GH_TOKEN"), "environments[0].version_probe.token_env", "CI"),
+        (probe("ACTIONS_RUNTIME_TOKEN"), "environments[0].version_probe.token_env", "CI"),
+        (probe("ACTIONS_ID_TOKEN_REQUEST_TOKEN"), "environments[0].version_probe.token_env", "CI"),
+        (probe("CI_JOB_TOKEN"), "environments[0].version_probe.token_env", "CI"),
+    ] {
+        let text = format!("version: \"0.1\"\nproject: p\n{yaml}");
+        let e = project::parse(&text).expect_err(&yaml);
+        assert_eq!(e.path, at, "{e}");
+        assert!(e.to_string().contains(needle), "{e}");
+    }
 }
 
 #[test]
@@ -116,6 +142,8 @@ fn values_are_checked_with_paths() {
         ("project: p\nslos:\n  - {name: a, label: '*', metric: p95, threshold: -1, comparison: lte, percentile_method: linear}\n", "slos[0].threshold"),
         ("project: p\nslos:\n  - {name: a, label: '*', metric: p95, threshold: 1, comparison: eq, percentile_method: linear}\n", "slos[0].comparison"),
         ("project: p\nslos:\n  - {name: a, label: '*', metric: p95, threshold: 1, comparison: lte, percentile_method: linear, window: warm}\n", "slos[0].window"),
+        ("project: p\nslos:\n  - {name: a, label: '*', metric: p95, threshold: 1, comparison: lte, percentile_method: linear, window: null}\n", "slos[0].window"),
+        ("project: p\nslos:\n  - {name: a, label: '*', metric: error_rate_pct, threshold: 1, comparison: lte, percentile_method: null}\n", "slos[0].percentile_method"),
         ("project: p\nslos:\n  - {label: '*', metric: p95, threshold: 1, comparison: lte, percentile_method: linear}\n", "slos[0].name"),
         ("project: p\nscenarios:\n  - name: a\n  - name: a\n", "scenarios[1].name"),
         ("project: p\nscenarios:\n  - name: a\n    tool: wrk\n", "scenarios[0].tool"),

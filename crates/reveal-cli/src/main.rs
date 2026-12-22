@@ -236,7 +236,7 @@ fn main() -> ExitCode {
         Ok(Outcome::SloBreached) => ExitCode::from(2),
         Ok(Outcome::Regressed) => ExitCode::from(3),
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", gate::one_line(&e));
             ExitCode::FAILURE
         }
     }

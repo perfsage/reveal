@@ -5,6 +5,7 @@
 //! (project, and the scenario or environment when it defines exactly one), the version probe,
 //! the `--run-context` file, flags.
 
+use crate::gate;
 use crate::run_args::RunArgs;
 use reveal_engine::ingest::auto_decode;
 use reveal_engine::model::Tool;
@@ -44,7 +45,14 @@ pub fn load_config(explicit: Option<&Path>, disabled: bool) -> Result<Option<Con
     let text = std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let file = project::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     for key in &file.unknown_keys {
-        eprintln!("warning: {}: unknown key {key} (ignored; check the spelling)", path.display());
+        eprintln!(
+            "warning: {}: unknown key {} (ignored; check the spelling)",
+            path.display(),
+            gate::one_line(key)
+        );
+    }
+    for w in &file.warnings {
+        eprintln!("warning: {}: {}", path.display(), gate::one_line(w));
     }
     eprintln!(
         "using {} (project {}, {} SLO{})",
@@ -117,7 +125,7 @@ pub fn resolve(run: &RunArgs, config: Option<&Config>, header: Option<&str>) -> 
             .map_err(|e| format!("Run Context in the perfsage.ingest/0 header: {e}"))?;
     }
     for skipped in m.apply_ci(|k| std::env::var(k).ok()) {
-        eprintln!("warning: skipping a CI variable: {skipped}");
+        eprintln!("warning: skipping a CI variable: {}", gate::one_line(&skipped.to_string()));
     }
     let explicit = run.resolve()?;
     if let Some(c) = config {
@@ -140,11 +148,13 @@ pub fn resolve(run: &RunArgs, config: Option<&Config>, header: Option<&str>) -> 
         if let (Some(p), None) = (probe_cfg, &explicit.release_version) {
             match probe(p) {
                 Ok(v) => {
-                    eprintln!("version probe: release {v} (from {})", p.url);
+                    eprintln!("version probe: release {} (from {})", gate::one_line(&v), p.url);
                     m.set("release_version", &v, "probe")
                         .map_err(|e| format!("version probe {}: {e}", p.url))?;
                 }
-                Err(e) => eprintln!("warning: version probe failed, release left unset: {e}"),
+                Err(e) => {
+                    eprintln!("warning: version probe failed, release left unset: {}", gate::one_line(&e))
+                }
             }
         }
     }

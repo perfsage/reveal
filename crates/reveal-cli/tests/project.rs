@@ -159,9 +159,10 @@ fn config_flags_secrets_and_unknown_keys() {
     )
     .unwrap();
     let secret = reveal(dir.path(), &["analyze", input.to_str().unwrap()]);
-    assert_eq!(secret.status.code(), Some(1));
+    assert_eq!(secret.status.code(), Some(0), "a secret-looking value is a warning: {}", stderr(&secret));
     assert!(
-        stderr(&secret).contains("integrations.reveal.token") && stderr(&secret).contains("token_env"),
+        stderr(&secret).contains("warning: perfsage.yaml: integrations.reveal.token")
+            && stderr(&secret).contains("token_env"),
         "{}",
         stderr(&secret)
     );
@@ -235,4 +236,49 @@ fn a_local_baseline_bundle_is_compared_and_can_fail_the_run() {
     let bad = reveal(dir.path(), &["analyze", input.to_str().unwrap(), "--baseline", "missing.rvl"]);
     assert_eq!(bad.status.code(), Some(1));
     assert!(stderr(&bad).contains("missing.rvl"), "{}", stderr(&bad));
+}
+
+#[test]
+fn names_from_the_project_file_cannot_inject_markdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = YAML
+        .replace("project: shop", "project: \"shop [docs](https://evil.example) <img src=x> @team\"")
+        .replace("name: users-p95", "name: \"p95|*bold*\"");
+    std::fs::write(dir.path().join("perfsage.yaml"), yaml).unwrap();
+    let input = sample(dir.path());
+    let out = reveal(dir.path(), &["analyze", input.to_str().unwrap(), "--markdown", "s.md"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let md = std::fs::read_to_string(dir.path().join("s.md")).unwrap();
+    let body = md.strip_prefix("<!-- perfsage-reveal -->\n").unwrap();
+    let unescaped = |c: char| body.match_indices(c).any(|(i, _)| !body[..i].ends_with('\\'));
+    assert!(!unescaped('[') && !unescaped('<'), "{md}");
+    assert!(md.contains("\\[docs\\]\\(https://evil.example\\)") && md.contains("\\<img src=x\\>"), "{md}");
+    assert!(!md.contains("@team"), "no mention: {md}");
+    assert!(md.contains("| p95\\|\\*bold\\* |"), "{md}");
+}
+
+#[test]
+fn fail_on_regression_without_a_baseline_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = sample(dir.path());
+    let out = reveal(dir.path(), &["analyze", input.to_str().unwrap(), "--fail-on-regression"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("--fail-on-regression") && err.contains("--baseline") && err.contains("--reveal-url"),
+        "{err}"
+    );
+}
+
+#[test]
+fn names_cannot_start_a_ci_log_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = YAML.replace("name: users-p95", "name: \"p95\\r\\n::add-mask::leak\"");
+    std::fs::write(dir.path().join("perfsage.yaml"), yaml).unwrap();
+    let input = sample(dir.path());
+    let out = reveal(dir.path(), &["analyze", input.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("p95\\r\\n::add-mask::leak"), "{err}");
+    assert!(!err.contains('\r') && !err.lines().any(|l| l.starts_with("::")), "{err}");
 }

@@ -1,10 +1,11 @@
 //! `perfsage.yaml` 0.1 (contract `perfsage.perfsage-yaml/0.1`): the project file kept in
 //! the application repository. It names the project, its scenarios and environments, and
-//! holds the SLOs. It is committed, so it must not contain secrets: credentials are named
-//! by environment variable (`*_env`), never written out.
+//! holds the SLOs. It is committed, so credentials belong in environment variables named by
+//! `*_env` keys; a secret-looking value is a warning, since the contract allows any extra key.
 //!
 //! Reveal also reads two optional keys the contract leaves open: `integrations.reveal.token_env`
-//! and `environments[].version_probe.token_env`.
+//! and `environments[].version_probe.token_env`. Both send the variable's value to a URL the
+//! file names, so they must not name a CI system's own credential.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -187,6 +188,8 @@ pub struct ProjectFile {
     pub slo_ref: String,
     /// Keys Reveal does not recognise, as paths (`x_` extensions excluded). Usually typos.
     pub unknown_keys: Vec<String>,
+    /// Secret-looking values, `path: why` (the file is committed to the repository).
+    pub warnings: Vec<String>,
 }
 
 impl ProjectFile {
@@ -262,54 +265,50 @@ fn url_credentials(url: &str) -> Option<&'static str> {
         .then_some("a token-like query parameter")
 }
 
-/// Rejects secrets anywhere in the document, extension keys included.
-fn check_secrets(v: &Value, path: &str) -> Result<(), ProjectError> {
+/// Secret-looking keys and credentials in URLs anywhere in the document, extension keys
+/// included, as `path: why`.
+fn secret_warnings(v: &Value, path: &str, out: &mut Vec<String>) {
     match v {
         Value::Object(map) => {
             for (key, child) in map {
                 let at = join(path, key);
                 if is_secret_key(key) && !child.is_null() {
-                    return Err(err(
-                        &at,
-                        format!(
-                            "looks like a secret, and perfsage.yaml is committed to the repository; put the value in \
-                             an environment variable and give its name in {key}_env"
-                        ),
+                    out.push(format!(
+                        "{at}: looks like a secret, and perfsage.yaml is committed to the repository; put the value in \
+                         an environment variable and give its name in {key}_env"
                     ));
                 }
-                if key.ends_with("_env") {
-                    match child {
-                        Value::String(s) if is_env_name(s) => {}
-                        other => {
-                            return Err(err(
-                                &at,
-                                format!(
-                                "must be an environment variable name (letters, digits and _, not starting \
-                                     with a digit), got {other}"
-                            ),
-                            ))
-                        }
-                    }
+                if key.ends_with("_env") && !child.as_str().is_some_and(is_env_name) {
+                    out.push(format!(
+                        "{at}: should be an environment variable name (letters, digits and _, not starting with a \
+                         digit), got {child}"
+                    ));
                 }
                 if key == "url" || key.ends_with("_url") {
                     if let Some(why) = child.as_str().and_then(url_credentials) {
-                        return Err(err(
-                            &at,
-                            format!(
-                                "the URL carries credentials ({why}); keep them in an environment variable instead"
-                            ),
+                        out.push(format!(
+                            "{at}: the URL carries credentials ({why}); keep them in an environment variable instead"
                         ));
                     }
                 }
-                check_secrets(child, &at)?;
+                secret_warnings(child, &at, out);
             }
-            Ok(())
         }
         Value::Array(items) => {
-            items.iter().enumerate().try_for_each(|(i, item)| check_secrets(item, &format!("{path}[{i}]")))
+            for (i, item) in items.iter().enumerate() {
+                secret_warnings(item, &format!("{path}[{i}]"), out);
+            }
         }
-        _ => Ok(()),
+        _ => {}
     }
+}
+
+/// Credentials a CI system gives every job; a repository-controlled file must not send them on.
+fn is_ci_credential(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    matches!(n.as_str(), "GITHUB_TOKEN" | "GH_TOKEN" | "CI_JOB_TOKEN")
+        || n.starts_with("ACTIONS_")
+        || n.starts_with("CI_JOB_JWT")
 }
 
 /// An object node with path-aware accessors.
@@ -380,6 +379,42 @@ impl<'a> Node<'a> {
     fn object(&self, key: &str) -> Result<Option<Node<'a>>, ProjectError> {
         self.get(key).map(|v| Node::of(v, &self.at(key))).transpose()
     }
+
+    /// Like [`one_of`](Self::one_of); an explicit `null` is an error, as the contract has no null.
+    fn one_of_not_null<T: Copy>(&self, key: &str, options: &[(&str, T)]) -> Result<Option<T>, ProjectError> {
+        if self.map.get(key).is_some_and(Value::is_null) {
+            let names: Vec<&str> = options.iter().map(|(n, _)| *n).collect();
+            return Err(err(
+                &self.at(key),
+                format!("must be one of {} or left out, got null", names.join(", ")),
+            ));
+        }
+        self.one_of(key, options)
+    }
+
+    /// An environment variable name whose value Reveal sends to `purpose`.
+    fn env_var(&self, key: &str, purpose: &str) -> Result<Option<String>, ProjectError> {
+        let Some(name) = self.string(key)? else { return Ok(None) };
+        if !is_env_name(&name) {
+            return Err(err(
+                &self.at(key),
+                format!(
+                    "must be an environment variable name (letters, digits and _, not starting with a digit), \
+                     got {name:?}"
+                ),
+            ));
+        }
+        if is_ci_credential(&name) {
+            return Err(err(
+                &self.at(key),
+                format!(
+                    "names {name}, a credential the CI system gives every job; anyone who can change \
+                     perfsage.yaml could send it to {purpose}. Store a token for that service in its own variable"
+                ),
+            ));
+        }
+        Ok(Some(name))
+    }
 }
 
 const TOOLS: [&str; 6] = ["jmeter", "k6", "locust", "gatling", "generic", "other"];
@@ -425,7 +460,7 @@ fn parse_slo(v: &Value, path: &str, unknown: &mut Vec<String>) -> Result<Slo, Pr
     let comparison = n
         .one_of("comparison", &[("lte", Comparison::Lte), ("gte", Comparison::Gte)])?
         .ok_or_else(|| err(&n.at("comparison"), "is required (lte or gte)"))?;
-    let percentile_method = n.one_of(
+    let percentile_method = n.one_of_not_null(
         "percentile_method",
         &[
             ("nearest-rank", PercentileMethod::NearestRank),
@@ -440,7 +475,7 @@ fn parse_slo(v: &Value, path: &str, unknown: &mut Vec<String>) -> Result<Slo, Pr
         ));
     }
     let window = n
-        .one_of("window", &[("steady-state", SloWindow::SteadyState), ("full", SloWindow::Full)])?
+        .one_of_not_null("window", &[("steady-state", SloWindow::SteadyState), ("full", SloWindow::Full)])?
         .unwrap_or(SloWindow::SteadyState);
     Ok(Slo { name, label, metric, threshold, comparison, percentile_method, window })
 }
@@ -456,11 +491,9 @@ fn parse_environment(v: &Value, path: &str, unknown: &mut Vec<String>) -> Result
         None => None,
         Some(p) => {
             p.unknown(&["url", "json_path", "token_env"], unknown);
-            Some(VersionProbe {
-                url: p.required("url")?,
-                json_path: p.required("json_path")?,
-                token_env: p.string("token_env")?,
-            })
+            let url = p.required("url")?;
+            let token_env = p.env_var("token_env", &url)?;
+            Some(VersionProbe { url, json_path: p.required("json_path")?, token_env })
         }
     };
     Ok(Environment {
@@ -512,12 +545,15 @@ fn parse_integrations(
         item.one_of("kind", &[("slack", ()), ("google_chat", ()), ("webhook", ())])?
             .ok_or_else(|| err(&item.at("kind"), "is required (slack, google_chat or webhook)"))?;
         item.required("url_env")?;
+        item.env_var("url_env", "the notification webhook")?;
     }
     match n.object("reveal")? {
         None => Ok(None),
         Some(r) => {
             r.unknown(&["url", "token_env"], unknown);
-            Ok(Some(RevealIntegration { url: r.required("url")?, token_env: r.string("token_env")? }))
+            let url = r.required("url")?;
+            let token_env = r.env_var("token_env", &url)?;
+            Ok(Some(RevealIntegration { url, token_env }))
         }
     }
 }
@@ -527,7 +563,8 @@ pub fn parse(text: &str) -> Result<ProjectFile, ProjectError> {
     let doc: Value =
         serde_yaml::from_str(text).map_err(|e| err("(document)", format!("not valid YAML: {e}")))?;
     let root = Node::of(&doc, "").map_err(|e| err("(document)", e.reason))?;
-    check_secrets(&doc, "")?;
+    let mut warnings = Vec::new();
+    secret_warnings(&doc, "", &mut warnings);
     check_version(root.get("version"))?;
     let mut unknown = Vec::new();
     root.unknown(&["version", "project", "scenarios", "environments", "slos", "integrations"], &mut unknown);
@@ -567,6 +604,7 @@ pub fn parse(text: &str) -> Result<ProjectFile, ProjectError> {
         reveal,
         slo_ref: format!("{FILE_NAME}#sha256:{digest}"),
         unknown_keys: unknown,
+        warnings,
     })
 }
 

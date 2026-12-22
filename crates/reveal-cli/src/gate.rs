@@ -160,8 +160,34 @@ pub fn junit(gate: &Gate, a: &Analysis, source: &str) -> String {
     junit_xml(source, &cases)
 }
 
+/// Text from the project file or the results, safe inline and in a table cell: Markdown and
+/// HTML punctuation are escaped, line breaks become spaces and `@` cannot mention anyone.
 fn cell(s: &str) -> String {
-    s.replace('|', "\\|").replace(['\n', '\r'], " ")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\r' => out.push(' '),
+            '@' => out.push_str("@\u{2060}"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '#' | '!' | '|' | '~' | '&' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Text for one terminal line: control characters are escaped, so a name cannot end the line
+/// and start a CI log command (`::add-mask::…`).
+pub fn one_line(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
+/// Text in a code span inside a table cell.
+fn code(s: &str) -> String {
+    format!("`{}`", s.replace('`', "'").replace('|', "\\|").replace(['\n', '\r'], " "))
 }
 
 fn signed_pct(m: &Metric) -> String {
@@ -237,7 +263,7 @@ pub fn markdown(
         context.push(format!("release {}", cell(r)));
     }
     context.push(format!("{} requests over {}", thousands(a.overall.rows), duration(a.overall.duration_s)));
-    context.push(format!("`{}`", source.replace('`', "'")));
+    context.push(code(source));
     md.push_str(&context.join(" · "));
     md.push_str("\n\n");
 
@@ -256,11 +282,7 @@ pub fn markdown(
     } else {
         md.push_str("| | SLO | Target | Value | Objective | Window |\n|---|---|---|---|---|---|\n");
         for s in &gate.slos {
-            let target = if s.label == "*" {
-                "all requests".to_string()
-            } else {
-                format!("`{}`", s.label.replace('`', "'"))
-            };
+            let target = if s.label == "*" { "all requests".to_string() } else { code(&s.label) };
             let unit = if s.metric == SloMetric::Apdex { "" } else { s.unit };
             let value =
                 s.value.map_or_else(|| "–".to_string(), |v| format!("{} {unit}", round_for(s.metric, v)));
@@ -272,7 +294,7 @@ pub fn markdown(
                 "| {} | {} | {} | {} | {} {} {} {} | {} |\n",
                 if s.passed { "✅" } else { "❌" },
                 cell(&s.name),
-                cell(&target),
+                target,
                 cell(value.trim()),
                 s.metric.as_str(),
                 s.comparison.symbol(),
@@ -337,6 +359,9 @@ mod tests {
     #[test]
     fn markdown_cells_and_numbers() {
         assert_eq!(cell("a|b\nc"), "a\\|b c");
+        assert_eq!(cell("[x](u) <b>*y*_@z\u{1}"), "\\[x\\]\\(u\\) \\<b\\>\\*y\\*\\_@\u{2060}z");
+        assert_eq!(code("a`b|c"), "`a'b\\|c`");
+        assert_eq!(one_line("a\r\n::x\té"), "a\\r\\n::x\\té");
         assert_eq!(thousands(1_234_567), "1,234,567");
         assert_eq!(duration(75.4), "1m 15s");
         assert_eq!(duration(3_725.0), "1h 2m");

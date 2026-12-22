@@ -178,6 +178,13 @@ impl AnalyzeArgs {
     pub fn run(self) -> Result<Outcome, String> {
         let config = context::load_config(self.config.as_deref(), self.no_config)?;
         let hub = self.hub(config.as_ref())?;
+        if self.fail_on_regression && self.baseline.is_none() && hub.is_none() {
+            return Err(
+                "--fail-on-regression needs something to compare with: pass --baseline FILE, or upload with \
+                        --reveal-url URL (or --upload) so the server picks the baseline"
+                    .into(),
+            );
+        }
         let stdin = self.input == "-";
         if hub.is_some() && stdin {
             return Err("uploading needs a results file; stdin cannot be uploaded".into());
@@ -229,7 +236,7 @@ impl AnalyzeArgs {
         .map_err(|e| e.to_string())?;
         let ingest_secs = started.elapsed().as_secs_f64();
         for w in &output.warnings {
-            eprintln!("warning: {w}");
+            eprintln!("warning: {}", gate::one_line(w));
         }
         let r = &output.report;
         let size = bundle::save(r, &self.out).map_err(|e| e.to_string())?;
@@ -275,14 +282,29 @@ impl AnalyzeArgs {
             hub.wait(&up.job_id)?;
             let url = hub.report_url(&up.report_id);
             eprintln!("report: {url}");
-            let answer = hub.baseline(&up.report_id)?;
-            let found = hub_baseline(hub, &up.report_id, &answer)?;
+            let looked_up = hub
+                .baseline(&up.report_id)
+                .and_then(|answer| hub_baseline(hub, &up.report_id, &answer).map(|found| (answer, found)));
+            let (answer, found) = match looked_up {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("warning: continuing without a baseline: {}", gate::one_line(&e));
+                    (json!({ "baseline": null, "reason": format!("the baseline lookup failed: {e}") }), None)
+                }
+            };
             match &found {
                 Some(b) => {
-                    eprintln!("baseline: {} ({})", b.name, b.report_url.as_deref().unwrap_or_default())
+                    eprintln!(
+                        "baseline: {} ({})",
+                        gate::one_line(&b.name),
+                        b.report_url.as_deref().unwrap_or_default()
+                    )
                 }
                 None => {
-                    eprintln!("baseline: none; {}", answer["reason"].as_str().unwrap_or("no reason given"))
+                    eprintln!(
+                        "baseline: none; {}",
+                        gate::one_line(answer["reason"].as_str().unwrap_or("no reason given"))
+                    )
                 }
             }
             upload = Some(json!({
@@ -345,12 +367,16 @@ impl AnalyzeArgs {
             eprintln!("{what}");
             if gate.source == "perfsage.yaml" {
                 for b in &gate.breaches {
-                    eprintln!("  {b}");
+                    eprintln!("  {}", gate::one_line(b));
                 }
             }
         }
         if let Some(b) = baseline.as_ref().filter(|b| b.regressed()) {
-            eprintln!("regressed against baseline {}: {}", b.name, b.regressions());
+            eprintln!(
+                "regressed against baseline {}: {}",
+                gate::one_line(&b.name),
+                gate::one_line(&b.regressions())
+            );
         }
         if self.fail_on_breach && !gate.passed {
             return Ok(Outcome::SloBreached);

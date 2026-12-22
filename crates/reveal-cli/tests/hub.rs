@@ -282,3 +282,103 @@ fn an_ingest_header_supplies_the_run_context() {
     assert_eq!(run["field_sources"]["release.version"], "ci");
     assert_eq!(run["run_id"], "01JH0000000000000000000001");
 }
+
+/// A Reveal 2.0-like hub: uploads work, `/baseline` answers `status`.
+fn old_hub(status: u16) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut size = 0usize;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            let session = |offset: usize, complete: bool| {
+                format!(
+                    r#"{{"session_id":"s1","report_id":"r1","job_id":"j1","offset":{offset},"complete":{complete},"chunk_size":1073741824}}"#
+                )
+            };
+            let (code, text) = if request.starts_with("POST /api/uploads/sessions ") {
+                size = serde_json::from_slice::<Value>(&body).unwrap()["size"].as_u64().unwrap() as usize;
+                (201, session(0, false))
+            } else if request.starts_with("PUT /api/uploads/sessions/s1") {
+                (200, session(size, true))
+            } else if request.starts_with("GET /api/jobs/j1 ") {
+                (200, r#"{"status":"done","progress_pct":100}"#.to_string())
+            } else if request.starts_with("GET /api/reports/r1/baseline ") {
+                (status, r#"{"detail":"No such API route: /api/reports/r1/baseline"}"#.to_string())
+            } else if request.starts_with("GET /stop ") {
+                return;
+            } else {
+                (404, r#"{"detail":"unexpected"}"#.to_string())
+            };
+            let reply = format!(
+                "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    (url, handle)
+}
+
+#[test]
+fn a_hub_without_baselines_warns_and_the_gate_still_decides() {
+    for status in [404, 500] {
+        let (url, handle) = old_hub(status);
+        let dir = tempfile::tempdir().unwrap();
+        let input = sample(dir.path(), "run.jtl", "6");
+        let out = reveal(
+            dir.path(),
+            &[("REVEAL_TOKEN", "t")],
+            &[
+                "analyze",
+                input.to_str().unwrap(),
+                "--reveal-url",
+                &url,
+                "--project",
+                "p",
+                "--fail-on-breach",
+                "--p90-ms",
+                "1e9",
+                "--p99-ms",
+                "1e9",
+                "--error-rate-pct",
+                "100",
+                "--json",
+            ],
+        );
+        let _ = reqwest::blocking::get(format!("{url}/stop"));
+        handle.join().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{status}: {}", stderr(&out));
+        let err = stderr(&out);
+        assert!(
+            err.contains("warning") && err.contains("baseline") && err.contains(&status.to_string()),
+            "{err}"
+        );
+        let j = json(&out);
+        assert_eq!(j["upload"]["report_id"], "r1");
+        assert_eq!(j["upload"]["baseline"], Value::Null);
+        assert!(
+            j["upload"]["baseline_reason"].as_str().unwrap().contains(&status.to_string()),
+            "{}",
+            j["upload"]
+        );
+        assert!(j.get("baseline").is_none(), "{j}");
+    }
+}
