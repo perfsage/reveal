@@ -12,6 +12,9 @@ Usage (no changes to the rest of your locustfile)::
     install(events, "requests.csv")
 
 or run with ``locust -f locustfile.py,reveal_locust.py`` and set ``REVEAL_LOCUST_LOG``.
+
+For Run Context, ``perfsage.ingest/0`` output and live frames, ``pip install reveal-locust``
+(see README.md in this directory); the package keeps this ``install`` API.
 """
 
 from __future__ import annotations

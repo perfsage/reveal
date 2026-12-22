@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.loadtest.end/0",
+  "title": "SignalPilot load-test end request 0",
+  "description": "Body of POST /api/loadtest/runs/{run_id}/end. The body may instead be empty, giving no end time. Answered with 202 and perfsage.loadtest.ended/0. Unknown properties are allowed.",
+  "type": "object",
+  "properties": {
+    "end": {
+      "description": "When the load test ended.",
+      "$ref": "#/$defs/date_time"
+    }
+  },
+  "$defs": {
+    "date_time": {
+      "description": "RFC 3339 timestamp with a UTC offset.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
+      "not": { "type": "string", "pattern": "[\\r\\n]" }
+    }
+  }
+}

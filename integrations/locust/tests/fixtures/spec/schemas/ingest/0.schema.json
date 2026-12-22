@@ -1,0 +1,395 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.ingest/0",
+  "title": "PerfSage ingest line 0",
+  "description": "One line of a perfsage.ingest/0 file: UTF-8 NDJSON named .ndjson, .ndjson.gz or .ndjson.zst, also the body of a live-run frame. A line with a schema key is a header, never a request; only the first line may be a header. Every other line is one request. Unknown properties are allowed; receivers ignore them.",
+  "type": "object",
+  "if": {
+    "required": [
+      "schema"
+    ]
+  },
+  "then": {
+    "$ref": "#/$defs/header"
+  },
+  "else": {
+    "$ref": "#/$defs/record"
+  },
+  "$defs": {
+    "header": {
+      "title": "Ingest header",
+      "description": "Optional first line. Declares the format and may carry the run's Run Context.",
+      "type": "object",
+      "required": [
+        "schema"
+      ],
+      "properties": {
+        "schema": {
+          "description": "Exactly perfsage.ingest/0.",
+          "const": "perfsage.ingest/0"
+        },
+        "run": {
+          "description": "Run Context of the run these records belong to.",
+          "$ref": "#/$defs/run_context"
+        }
+      }
+    },
+    "record": {
+      "title": "Ingest record",
+      "description": "One request.",
+      "type": "object",
+      "required": [
+        "t",
+        "e",
+        "l",
+        "s"
+      ],
+      "properties": {
+        "t": {
+          "description": "Request start, Unix epoch milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "e": {
+          "description": "Elapsed time in milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "l": {
+          "description": "Label: the request or transaction name.",
+          "type": "string",
+          "minLength": 1
+        },
+        "s": {
+          "description": "Success.",
+          "type": "boolean"
+        },
+        "c": {
+          "description": "Response code.",
+          "type": "string"
+        },
+        "m": {
+          "description": "Failure message.",
+          "type": "string"
+        },
+        "b": {
+          "description": "Bytes received.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "sb": {
+          "description": "Bytes sent.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "u": {
+          "description": "Active users at this moment, on this generator.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "tid": {
+          "description": "Thread or virtual-user id.",
+          "type": "string"
+        },
+        "g": {
+          "description": "Load generator id.",
+          "type": "string"
+        },
+        "lat": {
+          "description": "Time to first byte, milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "con": {
+          "description": "Connect time, milliseconds.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "not": {
+        "description": "A line with a schema key is a header.",
+        "required": [
+          "schema"
+        ]
+      }
+    },
+    "run_context": {
+      "title": "PerfSage Run Context 1.0",
+      "description": "Identity and circumstances of one load-test run. Unknown properties are allowed at every level; consumers MUST preserve them when they store or forward the document. Omit a field rather than sending null, unless the schema allows null.",
+      "type": "object",
+      "required": [
+        "schema",
+        "run_id",
+        "project"
+      ],
+      "properties": {
+        "schema": {
+          "description": "Producers of this version write perfsage.run-context/1.0. Any later 1.x is accepted.",
+          "type": "string",
+          "pattern": "^perfsage\\.run-context/1\\.(0|[1-9][0-9]*)$",
+          "not": {
+            "type": "string",
+            "pattern": "[\\r\\n]"
+          }
+        },
+        "run_id": {
+          "description": "Minted by the client so uploads are idempotent. A ULID is recommended.",
+          "type": "string",
+          "minLength": 1
+        },
+        "project": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scenario": {
+          "type": "string"
+        },
+        "release": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "type": "string"
+            },
+            "git_sha": {
+              "type": "string"
+            },
+            "build": {
+              "type": "string"
+            },
+            "source": {
+              "enum": [
+                "probe",
+                "ci",
+                "signalpilot",
+                "manual",
+                "flag"
+              ]
+            }
+          }
+        },
+        "environment": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "testbed_fingerprint": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$",
+              "not": {
+                "type": "string",
+                "pattern": "[\\r\\n]"
+              }
+            },
+            "testbed": {
+              "type": "object"
+            }
+          }
+        },
+        "sut": {
+          "type": "object",
+          "properties": {
+            "base_urls": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "k8s": {
+              "type": "object",
+              "properties": {
+                "context": {
+                  "type": "string"
+                },
+                "namespace": {
+                  "type": "string"
+                },
+                "workloads": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "generator": {
+          "type": "object",
+          "properties": {
+            "tool": {
+              "enum": [
+                "jmeter",
+                "k6",
+                "locust",
+                "gatling",
+                "generic",
+                "other"
+              ]
+            },
+            "tool_version": {
+              "type": "string"
+            },
+            "plan_hash": {
+              "type": "string"
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "cpus": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "mem_mb": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "os": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "load_profile": {
+          "$ref": "#/$defs/load_profile"
+        },
+        "ci": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "pipeline_id": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "pr": {
+              "type": "string"
+            }
+          }
+        },
+        "window": {
+          "description": "Test period. end is null or absent while the run is in progress, and must not precede start.",
+          "type": "object",
+          "required": [
+            "start"
+          ],
+          "properties": {
+            "start": {
+              "$ref": "#/$defs/date_time"
+            },
+            "end": {
+              "$ref": "#/$defs/nullable_date_time"
+            }
+          }
+        },
+        "slo_ref": {
+          "description": "Reference to the SLO definition applied, for example perfsage.yaml#sha256:<hex>.",
+          "type": "string"
+        },
+        "tags": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "field_sources": {
+          "description": "Where each field value came from, keyed by dotted field path. derived means computed from the results file.",
+          "type": "object",
+          "additionalProperties": {
+            "enum": [
+              "probe",
+              "ci",
+              "signalpilot",
+              "manual",
+              "flag",
+              "derived"
+            ]
+          }
+        }
+      }
+    },
+    "date_time": {
+      "description": "RFC 3339 timestamp with a UTC offset.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
+      "not": {
+        "type": "string",
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "nullable_date_time": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$",
+      "not": {
+        "type": "string",
+        "pattern": "[\\r\\n]"
+      }
+    },
+    "load_profile": {
+      "description": "Declared load shape. declared_model is taken from configuration or the test plan, never inferred from behaviour; absent means unknown.",
+      "type": "object",
+      "properties": {
+        "declared_model": {
+          "enum": [
+            "open",
+            "closed",
+            "unknown"
+          ]
+        },
+        "executor": {
+          "type": "string"
+        },
+        "target_users": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "target_rps": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "ramp_up_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "steady_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

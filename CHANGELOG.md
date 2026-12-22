@@ -3,6 +3,11 @@
 All notable changes to **PerfSage Reveal** are documented here.
 Version numbers follow [Semantic Versioning](https://semver.org/) and align with git tags (`v2.0.0`).
 
+## [Unreleased]
+
+### Added
+- **`reveal-locust` 0.1.0** (`integrations/locust/`, published to PyPI separately on `reveal-locust-v*` tags): Run Context for Locust tests, `perfsage.ingest/0` NDJSON output, live frames for the Reveal live API with a disk spool, `Retry-After` handling, abort and `reveal-locust replay`, master/worker support and optional SignalPilot start/end notification. The single-file `reveal_locust.py` CSV listener is unchanged. See [integrations/locust/CHANGELOG.md](integrations/locust/CHANGELOG.md).
+
 ## [2.0.0] — 2026-12-20
 
 A ground-up rewrite in Rust. One process replaces FastAPI, Redis and the arq worker.

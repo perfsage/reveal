@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.live.run-created/0",
+  "title": "Reveal live run created response 0",
+  "description": "Response to POST /api/live/runs (body: Run Context 1.x with run_id). 201 for a new run; 200 with the same id when the run_id was already registered. Unknown properties are allowed.",
+  "type": "object",
+  "required": ["id"],
+  "properties": {
+    "id": { "description": "Live run id used in the frames and finish URLs.", "type": "string", "minLength": 1 }
+  }
+}

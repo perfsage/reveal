@@ -1,0 +1,55 @@
+name: reveal-locust release
+
+# Tags look like reveal-locust-v0.1.0; they do not match the v* tags of the Reveal release workflows.
+on:
+  push:
+    tags: ["reveal-locust-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/locust.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/locust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check that the tag matches the package version
+        run: |
+          tag_version="${GITHUB_REF_NAME#reveal-locust-v}"
+          package_version="$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")"
+          if [ "$tag_version" != "$package_version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME is version $tag_version but integrations/locust/pyproject.toml says $package_version"
+            exit 1
+          fi
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reveal-locust-dist
+          path: integrations/locust/dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/reveal-locust/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: reveal-locust-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
