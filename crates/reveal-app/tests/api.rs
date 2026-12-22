@@ -30,6 +30,9 @@ async fn harness_chrome(max_upload: u64, chrome_bin: Option<&str>) -> Harness {
         host: "127.0.0.1".into(),
         port: 0,
         chrome_bin: chrome_bin.map(Into::into),
+        admin_password: None,
+        trusted_user_header: None,
+        insecure_no_auth: false,
     };
     let st = build_state(settings).await.unwrap();
     Harness { app: router(st), _dir: dir }

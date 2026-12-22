@@ -23,19 +23,44 @@ pub struct Settings {
     pub port: u16,
     /// Chrome/Chromium executable for PDF export (`CHROME_BIN`); searched for when unset.
     pub chrome_bin: Option<PathBuf>,
+    /// Enables the `/login` form (`PERFSAGE_ADMIN_PASSWORD`).
+    pub admin_password: Option<String>,
+    /// Lower-case header an SSO proxy sets to the signed-in user (`REVEAL_TRUSTED_USER_HEADER`).
+    pub trusted_user_header: Option<String>,
+    /// Allow a non-loopback bind without authentication (`REVEAL_INSECURE_NO_AUTH`).
+    pub insecure_no_auth: bool,
+}
+
+/// `.env` (without overriding real variables) merged with the process environment.
+pub fn env_vars() -> HashMap<String, String> {
+    let mut vars: HashMap<String, String> = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(".env") {
+        vars.extend(parse_dotenv(&text));
+    }
+    vars.extend(std::env::vars());
+    vars
+}
+
+/// Whether binding to `host` only accepts connections from this machine.
+pub fn is_loopback(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The database file named by `DATABASE_URL` (environment or `.env`), else the default.
+pub fn database_path_from_vars(vars: &HashMap<String, String>) -> PathBuf {
+    let url = vars.get("DATABASE_URL").map(|v| v.trim()).filter(|v| !v.is_empty());
+    database_path_from_url(url.unwrap_or(DEFAULT_DATABASE_URL))
 }
 
 pub const DEFAULT_MAX_UPLOAD: u64 = 64 << 30;
+const DEFAULT_DATABASE_URL: &str = "sqlite:///./data/perfsage.db";
 
 impl Settings {
     /// Reads `.env` (without overriding real variables) and the process environment.
     pub fn from_env() -> Result<Settings, ConfigError> {
-        let mut vars: HashMap<String, String> = HashMap::new();
-        if let Ok(text) = std::fs::read_to_string(".env") {
-            vars.extend(parse_dotenv(&text));
-        }
-        vars.extend(std::env::vars());
-        Settings::from_map(&vars)
+        Settings::from_map(&env_vars())
     }
 
     pub fn from_map(vars: &HashMap<String, String>) -> Result<Settings, ConfigError> {
@@ -60,15 +85,46 @@ impl Settings {
             value: port.to_string(),
             reason: "must be at most 65535".into(),
         })?;
+        let insecure_no_auth = match get("REVEAL_INSECURE_NO_AUTH") {
+            None => false,
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(ConfigError::Invalid {
+                        key: "REVEAL_INSECURE_NO_AUTH",
+                        value: v,
+                        reason: "use true or false".into(),
+                    })
+                }
+            },
+        };
+        let trusted_user_header = match get("REVEAL_TRUSTED_USER_HEADER") {
+            None => None,
+            Some(v) => {
+                let valid = v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+                if !valid {
+                    return Err(ConfigError::Invalid {
+                        key: "REVEAL_TRUSTED_USER_HEADER",
+                        value: v,
+                        reason: "must be an HTTP header name (letters, digits, - and _)".into(),
+                    });
+                }
+                Some(v.to_ascii_lowercase())
+            }
+        };
         Ok(Settings {
             debug: matches!(get("DEBUG").as_deref(), Some("1" | "true" | "True" | "TRUE")),
-            database_url: get("DATABASE_URL").unwrap_or_else(|| "sqlite:///./data/perfsage.db".into()),
+            database_url: get("DATABASE_URL").unwrap_or_else(|| DEFAULT_DATABASE_URL.into()),
             data_dir: PathBuf::from(get("DATA_DIR").unwrap_or_else(|| "data".into())),
             secret,
             max_upload_bytes: num("MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD)?,
-            host: get("HOST").unwrap_or_else(|| "0.0.0.0".into()),
+            host: get("HOST").unwrap_or_else(|| "127.0.0.1".into()),
             port,
             chrome_bin: get("CHROME_BIN").map(PathBuf::from),
+            admin_password: get("PERFSAGE_ADMIN_PASSWORD"),
+            trusted_user_header,
+            insecure_no_auth,
         })
     }
 
@@ -123,6 +179,44 @@ mod tests {
         assert_eq!(s.database_path(), PathBuf::from("./data/perfsage.db"));
         let e = Settings::from_map(&vars(&[("PERFSAGE_SECRET", "s"), ("PORT", "99999")])).unwrap_err();
         assert!(e.to_string().contains("99999"), "{e}");
+    }
+
+    #[test]
+    fn binds_loopback_by_default_with_no_auth_configured() {
+        let s = Settings::from_map(&vars(&[("PERFSAGE_SECRET", "s")])).unwrap();
+        assert_eq!(s.host, "127.0.0.1");
+        assert!(s.admin_password.is_none() && s.trusted_user_header.is_none() && !s.insecure_no_auth);
+    }
+
+    #[test]
+    fn auth_settings_are_read_and_validated() {
+        let s = Settings::from_map(&vars(&[
+            ("PERFSAGE_SECRET", "s"),
+            ("PERFSAGE_ADMIN_PASSWORD", "pw"),
+            ("REVEAL_TRUSTED_USER_HEADER", "X-Forwarded-User"),
+            ("REVEAL_INSECURE_NO_AUTH", "true"),
+        ]))
+        .unwrap();
+        assert_eq!(s.admin_password.as_deref(), Some("pw"));
+        assert_eq!(s.trusted_user_header.as_deref(), Some("x-forwarded-user"));
+        assert!(s.insecure_no_auth);
+        for (key, value) in
+            [("REVEAL_INSECURE_NO_AUTH", "maybe"), ("REVEAL_TRUSTED_USER_HEADER", "bad header")]
+        {
+            let e =
+                Settings::from_map(&vars(&[("PERFSAGE_SECRET", "s"), (key, value)])).unwrap_err().to_string();
+            assert!(e.contains(key) && e.contains(value), "{e}");
+        }
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for host in ["127.0.0.1", "127.8.9.1", "::1", "[::1]", "localhost", "LOCALHOST"] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.4", "reveal.internal", ""] {
+            assert!(!is_loopback(host), "{host}");
+        }
     }
 
     #[test]
