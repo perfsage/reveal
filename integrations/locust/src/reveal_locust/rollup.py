@@ -77,10 +77,45 @@ class LabelSummary:
     n: int = 0
     err: int = 0
     sum_el: int = 0
-    peak_rps: int = 0
     sketch: Sketch = field(default_factory=Sketch)
     codes: Counter[str] = field(default_factory=Counter)
     slowest: list[Slow] = field(default_factory=list)
+
+    def merge(self, other: LabelSummary, top_k: int = DEFAULT_TOP_K) -> None:
+        """Adds another producer's totals for the same label (sketches and counts are mergeable)."""
+        self.n += other.n
+        self.err += other.err
+        self.sum_el += other.sum_el
+        self.sketch.merge(other.sketch)
+        self.codes.update(other.codes)
+        self.slowest = sorted([*self.slowest, *other.slowest], reverse=True)[:top_k]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "l": self.label,
+            "n": self.n,
+            "err": self.err,
+            "sum_el": self.sum_el,
+            "sketch": self.sketch.to_json(),
+            "codes": dict(self.codes),
+            "slowest": [s.to_json() for s in self.slowest],
+        }
+
+    @classmethod
+    def from_json(cls, doc: dict[str, Any]) -> LabelSummary:
+        try:
+            slowest = [Slow(e=int(s["e"]), t=int(s["t"]), c=s.get("c")) for s in doc.get("slowest", [])]
+            return cls(
+                label=str(doc["l"]),
+                n=int(doc["n"]),
+                err=int(doc["err"]),
+                sum_el=int(doc["sum_el"]),
+                sketch=Sketch.from_json(doc["sketch"]),
+                codes=Counter({str(k): int(v) for k, v in dict(doc.get("codes", {})).items()}),
+                slowest=slowest,
+            )
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError(f"Malformed label summary {str(doc)[:200]}: {e}") from e
 
 
 class Rollup:
@@ -129,7 +164,6 @@ class Rollup:
         total.n += cell.n
         total.err += cell.err
         total.sum_el += cell.sum_el
-        total.peak_rps = max(total.peak_rps, cell.n)
         total.sketch.merge(cell.sketch)
         total.codes.update(cell.codes)
         heap = self._slow_heaps[cell.label]

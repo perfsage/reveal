@@ -49,6 +49,8 @@ include = ["src/reveal_locust", "tests", "README.md", "CHANGELOG.md", "LICENSE",
 testpaths = ["tests"]
 addopts = "--import-mode=importlib"
 pythonpath = ["tests"]
+# gevent's resolver thread pool is a real thread; the e2e tests fork Locust processes next to it
+filterwarnings = ["ignore:This process .* is multi-threaded, use of fork\\(\\) may lead to deadlocks:DeprecationWarning"]
 
 [tool.mypy]
 strict = true

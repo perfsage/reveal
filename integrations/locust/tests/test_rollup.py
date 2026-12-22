@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from reveal_locust.ingest import IngestRecord
-from reveal_locust.rollup import Rollup
+from reveal_locust.rollup import LabelSummary, Rollup
 from reveal_locust.sketch import Sketch
 
 
@@ -78,7 +82,7 @@ def test_summary_merges_seconds_per_label() -> None:
     summary = r.summary()
     assert [s.label for s in summary] == ["a", "b"]
     a = summary[0]
-    assert (a.n, a.err, a.peak_rps) == (6, 0, 3)
+    assert (a.n, a.err, a.sum_el) == (6, 0, 100)
     assert a.sketch.total() == 6
     assert [x.e for x in a.slowest] == [30, 20]
     b = summary[1]
@@ -93,3 +97,23 @@ def test_summary_survives_drain() -> None:
     r.drain()
     r.add(rec(1_000, 1))
     assert r.summary()[0].n == 2
+
+
+def test_summaries_round_trip_and_merge_across_producers() -> None:
+    w1, w2, both = Rollup(top_k=2), Rollup(top_k=2), Rollup(top_k=2)
+    for i in range(40):
+        r = rec(i * 100, i * 3, ok=i % 9 != 0, code=None if i % 9 else "500")
+        (w1 if i % 2 else w2).add(r)
+        both.add(r)
+    merged = LabelSummary.from_json(json.loads(json.dumps(w1.summary()[0].to_json())))
+    merged.merge(LabelSummary.from_json(w2.summary()[0].to_json()), top_k=2)
+    expected = both.summary()[0]
+    assert (merged.n, merged.err, merged.sum_el) == (expected.n, expected.err, expected.sum_el)
+    assert merged.sketch == expected.sketch
+    assert merged.codes == expected.codes
+    assert [s.e for s in merged.slowest] == [s.e for s in expected.slowest]
+
+
+def test_malformed_summary_is_rejected() -> None:
+    with pytest.raises(ValueError, match="Malformed label summary"):
+        LabelSummary.from_json({"l": "a"})
