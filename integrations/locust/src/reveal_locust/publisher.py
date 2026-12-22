@@ -10,10 +10,13 @@
   only grows the spool and the frames are replayed in order when Reveal is reachable again. Reveal
   ignores a repeated ``seq``, so delivery is exactly once.
 * Errors a retry cannot fix (401, 403, other 4xx, malformed responses) stop sending and keep the spool
-  for ``reveal-locust replay``.
+  for ``reveal-locust replay``. They are logged when they happen, and so is the start of an outage.
 
 The owner of the run (the local runner or the master) creates the live run and finishes it once its
 own frames are acknowledged; a worker waits for :meth:`set_live_id` and never creates or finishes.
+A new test refuses a ``run_id`` that Reveal already has: Reveal would ignore its frames as repeats.
+A run that Reveal lost (404) is recreated only while no frame has been acknowledged and no other
+producer was given its live id; later, the earlier frames cannot be resent and the error is fatal.
 Under Locust, gevent turns these threads into greenlets.
 """
 
@@ -35,6 +38,7 @@ from .spool import FrameSpool
 logger = logging.getLogger(__name__)
 
 MAX_RUN_RECREATIONS = 3
+OUTAGE_REMINDER_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -98,6 +102,8 @@ class LivePublisher:
         options: PublisherOptions,
         on_abort: Callable[[str], None],
         on_live_id: Callable[[str], None] | None = None,
+        *,
+        allow_existing_run: bool = False,
     ) -> None:
         self.client = client
         self.spool = spool
@@ -106,6 +112,7 @@ class LivePublisher:
         self.options = options
         self._on_abort = on_abort
         self._on_live_id = on_live_id
+        self._allow_existing_run = allow_existing_run
         newest = spool.newest()
         self._next_seq = 0 if newest is None else newest + 1
         self._live_id = spool.live_id()
@@ -138,6 +145,11 @@ class LivePublisher:
         self._report_id: str | None = None
         self._closed = False
         self._sealing_done = False
+        self._finish_run = True
+        self._create_uncertain = False
+        self._acked_for_live = 0
+        self._live_shared = False
+        self._outage_logged_at: float | None = None
         self._done = threading.Event()
         self._result: PublishResult | None = None
         self._sealer: threading.Thread | None = None
@@ -147,6 +159,8 @@ class LivePublisher:
     def start(self) -> None:
         if self._sender is not None:
             raise RuntimeError(f"LivePublisher for {self.spool.dir} was already started")
+        if not self.spool.acquire_lock():
+            raise RuntimeError(f"Spool {self.spool.dir} is in use by another process (its lock file is held)")
         self._sealer = threading.Thread(target=self._run_sealer, name="reveal-locust-seal", daemon=True)
         self._sender = threading.Thread(target=self._run_sender, name="reveal-locust-send", daemon=True)
         self._sealer.start()
@@ -248,59 +262,116 @@ class LivePublisher:
                 self._wake.wait(timeout)
             self._wake_pending = False
 
+    def _set_fatal(self, message: str) -> None:
+        self._fatal = message
+        logger.error("reveal-locust: live frames for producer %r stopped: %s; frames stay in %s", self.producer,
+                     message, self.spool.dir)  # fmt: skip
+
+    def _note_retry(self, e: ApiError) -> None:
+        if e.status == 429:
+            return  # throttling is part of normal operation; counted in the stats
+        now = time.monotonic()
+        if self._outage_logged_at is not None and now - self._outage_logged_at < OUTAGE_REMINDER_S:
+            return
+        self._outage_logged_at = now
+        what = "cannot reach Reveal" if e.status == 0 else "Reveal is not accepting frames"
+        logger.warning("reveal-locust: %s (%s); %d frames of producer %r are kept in %s and retried", what, e,
+                       self.spool.pending_frames(), self.producer, self.spool.dir)  # fmt: skip
+
+    def _note_success(self) -> None:
+        if self._outage_logged_at is not None:
+            self._outage_logged_at = None
+            logger.info("reveal-locust: Reveal accepts frames again; sending %d spooled frames of producer %r",
+                        self.spool.pending_frames(), self.producer)  # fmt: skip
+
+    def _open_run(self) -> str:
+        try:
+            run = self.client.open_run(self.spool.run_context())
+        except ApiError as e:
+            if e.retryable:
+                self._create_uncertain = True  # Reveal may have created the run before the error
+            raise
+        if not run.created and not self._allow_existing_run and not self._create_uncertain:
+            raise ApiError(f"Reveal already has a live run for run_id {self.spool.run_id()} (live run {run.id}, "
+                           "HTTP 200); it would ignore this test's frames as repeats. Use a new --reveal-run-id",
+                           200, retryable=False)  # fmt: skip
+        return run.id
+
     def _run_sender(self) -> None:
         backoff = self.options.min_backoff_s
         recreations = 0
         while not self._stop.is_set():
+            stage = "create"
             try:
                 live = self._live_id
                 if live is None:
                     if not self.owner:
                         self._live_known.wait(self.options.flush_interval_s)
                         continue
-                    live = self.client.create_run(self.spool.run_context())
+                    live = self._open_run()
                     self._live_id = live
+                    self._acked_for_live = 0
                     self.spool.set_live_id(live)
                     self._live_known.set()
                     if self._on_live_id is not None:
+                        self._live_shared = True
                         self._on_live_id(live)
                 seq = self.spool.oldest()
                 if seq is None:
                     if self._sealing_done:
-                        if self.owner:
-                            self._report_id = self.client.finish(live)
-                        self.spool.delete_all()
+                        if self._finish_run:
+                            if self.owner:
+                                stage = "finish"
+                                self._report_id = self.client.finish(live)
+                            if self._stop.is_set():
+                                return  # finish() gave up waiting and reported the spool as kept
+                            self.spool.delete_all()
                         self._done.set()
                         return
                     self._wait_for_work(self.options.flush_interval_s)
                     continue
+                stage = "frame"
                 body = self.spool.read(seq)
                 ack = self.client.post_frame(live, seq, self.producer, body)
                 if ack.ack != seq:
-                    self._fatal = (f"Reveal acknowledged seq {ack.ack} for frame {seq} of producer "
-                                   f"{self.producer!r} in live run {live}; stopped sending")  # fmt: skip
+                    self._set_fatal(f"Reveal acknowledged seq {ack.ack} for frame {seq} of producer "
+                                    f"{self.producer!r} in live run {live}; stopped sending")  # fmt: skip
                     return
                 self.spool.delete(seq)
+                self._acked_for_live += 1
                 with self._buf_lock:
                     self._sent += 1
                     self._bytes_sent += len(body)
                 backoff = self.options.min_backoff_s
                 recreations = 0
+                self._note_success()
                 if ack.abort:
                     self._handle_abort(ack.reason)
             except ApiError as e:
                 self._last_error = str(e)
-                if e.status == 404 and self.owner and self._live_id is not None and recreations < MAX_RUN_RECREATIONS:
-                    recreations += 1
-                    self._live_id = None
-                elif not e.retryable:
-                    self._fatal = str(e)
+                if e.status == 404 and stage == "frame":
+                    if self.owner and self._acked_for_live == 0 and not self._live_shared and \
+                            recreations < MAX_RUN_RECREATIONS:  # fmt: skip
+                        recreations += 1
+                        self._create_uncertain = True
+                        self._live_id = None
+                        continue
+                    self._set_fatal(f"{e}; Reveal no longer knows live run {self._live_id}, and frames already "
+                                    f"acknowledged ({self._acked_for_live}) or sent by other producers cannot be "
+                                    "resent to a new run")  # fmt: skip
+                    return
+                if stage == "finish" and not e.retryable:
+                    self._set_fatal(f"Finishing live run {self._live_id} failed: {e}")
+                    return
+                if not e.retryable:
+                    self._set_fatal(str(e))
                     return
                 with self._buf_lock:
                     self._retries += 1
                     if e.status == 429:
                         self._throttled += 1
-                if e.status == 429 and e.retry_after_s is not None:
+                self._note_retry(e)
+                if e.retry_after_s is not None:
                     delay = min(e.retry_after_s, self.options.max_retry_after_s)
                 else:
                     delay = backoff / 2 + random.uniform(0, backoff / 2)
@@ -308,7 +379,7 @@ class LivePublisher:
                 if self._stop.wait(delay):
                     return
             except OSError as e:
-                self._fatal = f"Spool I/O in {self.spool.dir} failed: {e}"
+                self._set_fatal(f"Spool I/O in {self.spool.dir} failed: {e}")
                 return
 
     def _handle_abort(self, reason: str | None) -> None:
@@ -324,9 +395,11 @@ class LivePublisher:
                            "--reveal-ignore-abort", text)  # fmt: skip
 
     # -- shutdown --------------------------------------------------------------------------
-    def finish(self, timeout_s: float) -> PublishResult:
+    def finish(self, timeout_s: float, *, finish_run: bool = True) -> PublishResult:
         """Seals what is buffered and waits up to ``timeout_s`` for every frame to be acknowledged (and, for
-        the owner, for the run to be finished). Idempotent: later calls return the first result."""
+        the owner, for the run to be finished). With ``finish_run=False`` the frames are delivered but the
+        run is not finished and the spool is kept, for ``reveal-locust replay`` to finish later.
+        Idempotent: later calls return the first result."""
         with self._finish_lock:
             if self._result is not None:
                 return self._result
@@ -340,6 +413,7 @@ class LivePublisher:
                 self.spool.set_finish_requested(True)
             except OSError as e:
                 self._last_error = f"Recording finish in {self.spool.dir} failed: {e}"
+            self._finish_run = finish_run
             self._sealing_done = True
             self._signal()
             deadline = time.monotonic() + max(0.0, timeout_s)
@@ -352,6 +426,7 @@ class LivePublisher:
             self._signal()
             if sender is not None:
                 sender.join(2.0)
+            self.spool.release_lock()
             error = None
             if not drained:
                 error = self._fatal or (
@@ -366,6 +441,6 @@ class LivePublisher:
                 report_id=self._report_id,
                 error=error,
                 stats=self.stats(),
-                spool_dir=None if drained else self.spool.dir,
+                spool_dir=None if drained and finish_run else self.spool.dir,
             )
             return self._result

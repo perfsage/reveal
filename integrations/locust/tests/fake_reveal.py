@@ -58,6 +58,8 @@ class State:
     fail: dict[tuple[str, int], int] = field(default_factory=dict)  # (producer, seq) -> status, once
     abort_at: dict[tuple[str, int], str] = field(default_factory=dict)  # (producer, seq) -> reason
     create_failures: int = 0  # answer POST /api/live/runs with 503 this many times
+    finish_failures: int = 0  # answer POST .../finish with 503 this many times
+    fail_retry_after: dict[tuple[str, int], int] = field(default_factory=dict)  # Retry-After for a ``fail`` entry
 
 
 class FakeReveal:
@@ -113,6 +115,14 @@ class FakeReveal:
     def producers(self) -> set[str]:
         with self.lock:
             return {f.producer for f in self.state.frames}
+
+    def forget(self, run_id: str) -> None:
+        """Drops a live run, as a Reveal server that lost its state would (frames and finish then get 404)."""
+        with self.lock:
+            live_id = self.state.runs.pop(run_id)
+            self.state.contexts.pop(live_id)
+            for k in [k for k in self.state.next_seq if k[0] == live_id]:
+                del self.state.next_seq[k]
 
     # -- request handling --------------------------------------------------------------------
     def _respond(self, h: BaseHTTPRequestHandler, status: int, body: dict[str, Any] | None,
@@ -255,7 +265,7 @@ class FakeReveal:
         with self.lock:
             if key in self.state.fail:
                 status = self.state.fail.pop(key)
-                retry_after = None
+                retry_after = self.state.fail_retry_after.pop(key, None)
             elif key in self.state.throttle:
                 status = 429
                 retry_after = self.state.throttle.pop(key)
@@ -266,7 +276,8 @@ class FakeReveal:
             self._respond(h, 429, {"detail": "slow down"}, {"Retry-After": str(retry_after)})
             return
         if status != 200:
-            self._respond(h, status, {"detail": "scripted failure"})
+            headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+            self._respond(h, status, {"detail": "scripted failure"}, headers)
             return
         with self.lock:
             expected = self.state.next_seq.get((live_id, producer), 0)
@@ -292,8 +303,14 @@ class FakeReveal:
             return
         with self.lock:
             known = live_id in self.state.contexts
-            if known:
+            failing = known and self.state.finish_failures > 0
+            if failing:
+                self.state.finish_failures -= 1
+            elif known:
                 self.state.finished.append((live_id, time.time()))
+        if failing:
+            self._respond(h, 503, {"detail": "busy"})
+            return
         if not known:
             self._reject(h, 404, f"unknown live run {live_id}")
             return

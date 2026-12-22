@@ -31,6 +31,14 @@ class ApiError(Exception):
 
 
 @dataclass(frozen=True)
+class LiveRun:
+    """``created`` is false when Reveal already had a live run with this ``run_id`` (HTTP 200 instead of 201)."""
+
+    id: str
+    created: bool
+
+
+@dataclass(frozen=True)
 class FrameAck:
     ack: int
     abort: bool
@@ -95,6 +103,11 @@ class HttpClient:
         self._opener = urllib.request.build_opener(_NoRedirect())
 
     def _post(self, path: str, body: bytes, content_type: str | None, encoding: str | None) -> object:
+        return self._post_status(path, body, content_type, encoding)[1]
+
+    def _post_status(
+        self, path: str, body: bytes, content_type: str | None, encoding: str | None
+    ) -> tuple[int, object]:
         shown = f"POST {redact(self.base_url)}{path}"
         req = urllib.request.Request(self.base_url + path, data=body, method="POST")
         req.add_header("Accept", "application/json")
@@ -118,16 +131,19 @@ class HttpClient:
         if not 200 <= status < 300:
             raise ApiError(f"{shown} returned HTTP {status}{_snippet(raw)}", status)
         if not raw:
-            return {}
+            return status, {}
         try:
-            return json.loads(raw)
+            return status, json.loads(raw)
         except ValueError as e:
             raise ApiError(f"{shown} returned HTTP {status} with a body that is not JSON{_snippet(raw)}", status,
                            retryable=False) from e  # fmt: skip
 
     def _post_json(self, path: str, doc: dict[str, Any]) -> object:
+        return self._post_json_status(path, doc)[1]
+
+    def _post_json_status(self, path: str, doc: dict[str, Any]) -> tuple[int, object]:
         body = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        return self._post(path, body, "application/json", None)
+        return self._post_status(path, body, "application/json", None)
 
     def _require_text(self, body: object, field: str, contract: str, path: str) -> str:
         value = body.get(field) if isinstance(body, dict) else None
@@ -140,10 +156,15 @@ class HttpClient:
 class RevealClient(HttpClient):
     """``POST /api/live/runs``, ``.../frames?seq=N&producer=P`` and ``.../finish``."""
 
-    def create_run(self, run_context: dict[str, Any]) -> str:
-        """Creates the live run, or re-attaches when the ``run_id`` already exists; returns the live id."""
+    def open_run(self, run_context: dict[str, Any]) -> LiveRun:
+        """Creates the live run, or re-attaches when Reveal already has its ``run_id``."""
         path = "/api/live/runs"
-        return self._require_text(self._post_json(path, run_context), "id", "perfsage.live.run-created/0", path)
+        status, body = self._post_json_status(path, run_context)
+        return LiveRun(self._require_text(body, "id", "perfsage.live.run-created/0", path), created=status == 201)
+
+    def create_run(self, run_context: dict[str, Any]) -> str:
+        """Like :meth:`open_run`, returning only the live id."""
+        return self.open_run(run_context).id
 
     def post_frame(self, live_id: str, seq: int, producer: str, gz_ndjson: bytes) -> FrameAck:
         path = f"/api/live/runs/{quote(live_id, safe='')}/frames?seq={seq}&producer={quote(producer, safe='')}"

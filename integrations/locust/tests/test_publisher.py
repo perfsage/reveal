@@ -211,3 +211,99 @@ def test_options_are_validated() -> None:
         PublisherOptions(flush_interval_s=0)
     with pytest.raises(ValueError, match="max_backoff_s"):
         PublisherOptions(min_backoff_s=2, max_backoff_s=1)
+
+
+def test_a_run_id_reveal_already_has_is_refused(fake: FakeReveal, tmp_path: Path,
+                                                caplog: pytest.LogCaptureFixture) -> None:  # fmt: skip
+    caplog.set_level(logging.ERROR, logger="reveal_locust")
+    RevealClient(fake.url, None).create_run(RUN)
+    pub = make(fake, tmp_path)
+    pub.start()
+    pub.offer(rec(0))
+    wait_until(lambda: "already has a live run for run_id 01RUN" in caplog.text)
+    result = pub.finish(timeout_s=1)
+    assert not result.drained
+    assert result.error is not None and "already has a live run for run_id 01RUN" in result.error
+    assert fake.state.frames == [] and fake.state.finished == []
+
+
+def test_an_existing_run_is_accepted_when_allowed(fake: FakeReveal, tmp_path: Path) -> None:
+    RevealClient(fake.url, None).create_run(RUN)
+    spool = FrameSpool.create(tmp_path, fake.url, RUN, "0", owner=True)
+    pub = LivePublisher(RevealClient(fake.url, None), spool, FAST, on_abort=print, allow_existing_run=True)
+    pub.start()
+    pub.offer(rec(0))
+    assert pub.finish(timeout_s=5).drained
+
+
+def test_lost_run_is_recreated_only_before_any_frame_was_acknowledged(fake: FakeReveal, tmp_path: Path) -> None:
+    pub = make(fake, tmp_path)
+    pub.start()
+    wait_until(lambda: len(fake.state.created) == 1)
+    fake.forget("01RUN")
+    pub.offer(rec(0))
+    wait_until(lambda: len(fake.frames_of("0")) == 1)
+    assert len(fake.state.created) == 2
+    fake.forget("01RUN")
+    pub.offer(rec(1))
+    result = pub.finish(timeout_s=2)
+    assert not result.drained
+    assert result.error is not None and "HTTP 404" in result.error and "frames already acknowledged" in result.error
+    assert len(fake.state.created) == 2
+
+
+def test_lost_run_at_finish_is_not_recreated(fake: FakeReveal, tmp_path: Path) -> None:
+    pub = make(fake, tmp_path)
+    pub.start()
+    wait_until(lambda: len(fake.state.created) == 1)
+    fake.forget("01RUN")
+    result = pub.finish(timeout_s=2)
+    assert not result.drained
+    assert result.error is not None and "finish" in result.error and "HTTP 404" in result.error
+    assert len(fake.state.created) == 1
+
+
+def test_retry_after_is_honoured_on_503(fake: FakeReveal, tmp_path: Path) -> None:
+    fake.state.fail[("0", 0)] = 503
+    fake.state.fail_retry_after[("0", 0)] = 1
+    pub = make(fake, tmp_path)
+    pub.start()
+    pub.offer(rec(0))
+    assert pub.finish(timeout_s=5).drained
+    frame_calls = [c for c in fake.state.calls if "/frames" in c.path]
+    assert [c.status for c in frame_calls] == [503, 200]
+    assert frame_calls[1].at - frame_calls[0].at >= 0.9
+
+
+def test_finish_without_finishing_the_run_keeps_the_spool(fake: FakeReveal, tmp_path: Path) -> None:
+    pub = make(fake, tmp_path)
+    pub.start()
+    pub.offer(rec(0))
+    result = pub.finish(timeout_s=5, finish_run=False)
+    assert result.drained and result.report_id is None
+    assert result.spool_dir is not None and (result.spool_dir / "manifest.json").exists()
+    assert len(fake.records("0")) == 1 and fake.state.finished == []
+    assert FrameSpool.open(result.spool_dir).pending_frames() == 0
+
+
+def test_errors_are_logged_when_they_happen(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="reveal_locust")
+    spool = FrameSpool.create(tmp_path, "http://127.0.0.1:9", RUN, "0", owner=True)
+    pub = LivePublisher(RevealClient("http://127.0.0.1:9", None, timeout_s=1), spool, FAST, on_abort=print)
+    pub.start()
+    pub.offer(rec(0))
+    wait_until(lambda: "cannot reach Reveal" in caplog.text)
+    time.sleep(0.5)
+    assert caplog.text.count("cannot reach Reveal") == 1
+    pub.finish(timeout_s=0.1)
+
+
+def test_the_spool_is_locked_while_publishing(fake: FakeReveal, tmp_path: Path) -> None:
+    pub = make(fake, tmp_path)
+    pub.start()
+    assert not FrameSpool.open(pub.spool.dir).acquire_lock()
+    result = pub.finish(timeout_s=5, finish_run=False)
+    assert result.spool_dir is not None
+    other = FrameSpool.open(result.spool_dir)
+    assert other.acquire_lock()
+    other.release_lock()

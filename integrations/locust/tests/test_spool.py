@@ -77,3 +77,28 @@ def test_find_spools(tmp_path: Path) -> None:
     assert find_spools(tmp_path) == sorted([a.dir, b.dir])
     assert find_spools(a.dir) == [a.dir]
     assert find_spools(tmp_path / "nope") == []
+
+
+def test_lock_is_exclusive_until_released(tmp_path: Path) -> None:
+    s = FrameSpool.create(tmp_path, "http://reveal", RUN, "0", owner=True)
+    assert s.acquire_lock()
+    other = FrameSpool.open(s.dir)
+    assert not other.acquire_lock()
+    s.release_lock()
+    assert other.acquire_lock()
+    other.release_lock()
+
+
+def test_delete_all_tolerates_a_run_directory_removed_by_another_producer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = FrameSpool.create(tmp_path, "http://reveal", RUN, "a", owner=True)
+    real_rmdir = Path.rmdir
+
+    def racing_rmdir(self: Path) -> None:
+        real_rmdir(self)  # the other producer removes the run directory first
+        real_rmdir(self)
+
+    monkeypatch.setattr(Path, "rmdir", racing_rmdir)
+    s.delete_all()
+    assert not (tmp_path / "01_RUN").exists()

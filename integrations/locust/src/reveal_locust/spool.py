@@ -4,19 +4,29 @@ Layout (the same as the Reveal Listener for JMeter): ``<root>/<run_id>/<producer
 plus ``manifest.json`` holding the Reveal URL, the Run Context, the live run id once known, whether this
 producer owns the run (creates and finishes it) and whether finish was requested. Frames are deleted
 only after Reveal acknowledges them, so an outage or crash loses nothing. The manifest never holds secrets.
+
+A process that sends a spool holds an exclusive ``flock`` on its ``lock`` file, so ``reveal-locust replay``
+leaves spools of a running test alone. Windows has no ``flock``; there the lock always succeeds.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 
 MANIFEST = "manifest.json"
+LOCK = "lock"
 MANIFEST_SCHEMA = "perfsage.reveal-locust.spool/1"
 _FRAME = re.compile(r"frame-(\d{12})\.ndjson\.gz")
 
@@ -28,7 +38,10 @@ def safe_name(s: str) -> str:
 
 def _atomic_write(path: Path, data: bytes) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -38,6 +51,7 @@ class FrameSpool:
         self._manifest = manifest
         self._lock = threading.Lock()
         self._pending: dict[int, int] = {}
+        self._lock_file: IO[bytes] | None = None
 
     @classmethod
     def create(
@@ -154,14 +168,42 @@ class FrameSpool:
             self._manifest["finish_requested"] = requested
             self._save()
 
+    def acquire_lock(self) -> bool:
+        """Takes the spool's exclusive lock; ``False`` when another process (or handle) holds it."""
+        if self._lock_file is not None:
+            return True
+        f = open(self.dir / LOCK, "ab")  # noqa: SIM115  # held open until release_lock
+        if fcntl is not None:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                f.close()
+                if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    return False
+                raise
+        self._lock_file = f
+        return True
+
+    def release_lock(self) -> None:
+        if self._lock_file is not None:
+            self._lock_file.close()  # closing releases the flock
+            self._lock_file = None
+
     def delete_all(self) -> None:
         """Removes this spool directory and, when it is then empty, its run directory."""
         with self._lock:
+            self.release_lock()
             shutil.rmtree(self.dir, ignore_errors=False)
             self._pending.clear()
             run_dir = self.dir.parent
-            if run_dir.is_dir() and not any(run_dir.iterdir()):
-                run_dir.rmdir()
+            try:
+                if not any(run_dir.iterdir()):
+                    run_dir.rmdir()
+            except FileNotFoundError:
+                pass  # another producer of the run removed it first
+            except OSError as e:
+                if e.errno != errno.ENOTEMPTY:  # another producer of the run created its spool meanwhile
+                    raise
 
 
 def find_spools(root: str | Path) -> list[Path]:

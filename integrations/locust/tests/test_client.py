@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from fake_reveal import FakeReveal
-from reveal_locust.client import ApiError, FrameAck, RevealClient, SignalPilotClient, parse_retry_after
+from reveal_locust.client import ApiError, FrameAck, LiveRun, RevealClient, SignalPilotClient, parse_retry_after
 
 RUN = {"schema": "perfsage.run-context/1.0", "run_id": "01RUN", "project": "p"}
 FRAME = gzip.compress(b'{"t":1,"e":2,"l":"a","s":true}\n')
@@ -113,3 +113,19 @@ def test_signalpilot_start_needs_namespace() -> None:
     sp = SignalPilotClient("http://127.0.0.1:9", None)
     with pytest.raises(ValueError, match=r"sut\.k8s\.namespace.*--signalpilot-namespace.*01RUN"):
         sp.start(RUN)
+
+
+def test_open_run_says_whether_reveal_created_the_run(fake: FakeReveal) -> None:
+    c = RevealClient(fake.url, "s3cret", timeout_s=5)
+    assert c.open_run(RUN) == LiveRun(id="live-01RUN", created=True)
+    assert c.open_run(RUN) == LiveRun(id="live-01RUN", created=False)
+
+
+def test_retry_after_is_read_from_any_status(fake: FakeReveal) -> None:
+    c = RevealClient(fake.url, "s3cret", timeout_s=5)
+    live = c.create_run(RUN)
+    fake.state.fail[("0", 0)] = 503
+    fake.state.fail_retry_after[("0", 0)] = 7
+    with pytest.raises(ApiError) as info:
+        c.post_frame(live, 0, "0", FRAME)
+    assert (info.value.status, info.value.retry_after_s, info.value.retryable) == (503, 7.0, True)
