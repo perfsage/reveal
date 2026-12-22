@@ -138,6 +138,9 @@ async fn token_scopes_distinguish_401_from_403() {
     let bad = h.get("/api/reports", &[("authorization", "Bearer rvl_x_y")]).await;
     assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
     assert_eq!(h.get("/healthz", &[]).await.status, StatusCode::OK);
+    let lower = read.replacen("Bearer", "bearer", 1);
+    let r = h.get("/api/reports", &[("authorization", &lower)]).await;
+    assert_eq!(r.status, StatusCode::OK, "auth schemes are case-insensitive");
     assert_eq!(h.get("/static/app.css", &[]).await.status, StatusCode::OK);
 
     // (method, path, the scopes that get past auth)

@@ -64,6 +64,11 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, token) = header_str(headers, "authorization")?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
 /// Browsers send `Origin` on cross-site posts; it must name the host being addressed.
 fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else { return true };
@@ -110,10 +115,8 @@ fn has_session(settings: &Settings, headers: &HeaderMap) -> AppResult<bool> {
 /// The scope the request's credentials grant. A bearer token, when sent, is the only
 /// credential considered. Sessions and the SSO header act as the single admin.
 async fn principal(st: &AppState, headers: &HeaderMap) -> AppResult<Option<Scope>> {
-    if let Some(auth) = header_str(headers, "authorization") {
-        if let Some(token) = auth.strip_prefix("Bearer ") {
-            return tokens::verify(&st.db, token.trim()).await;
-        }
+    if let Some(token) = bearer_token(headers) {
+        return tokens::verify(&st.db, token).await;
     }
     let via_proxy = st
         .settings
@@ -162,8 +165,7 @@ fn unauthenticated(st: &AppState, headers: &HeaderMap, uri: &Uri) -> AppResult<R
 
 async fn authorize(st: &AppState, req: &Parts) -> AppResult<Option<Response>> {
     let (method, uri, headers) = (&req.method, &req.uri, &req.headers);
-    let bearer = header_str(headers, "authorization").is_some_and(|v| v.starts_with("Bearer "));
-    if !is_safe(method) && !bearer && !same_origin(headers, uri) {
+    if !is_safe(method) && bearer_token(headers).is_none() && !same_origin(headers, uri) {
         return Ok(Some(detail(
             StatusCode::FORBIDDEN,
             format!(
