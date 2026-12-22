@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
@@ -36,6 +36,7 @@ const FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PENDING_PER_CLIENT: usize = 4;
 /// The same across all addresses.
 const MAX_PENDING_LOGINS: usize = 32;
+const FORWARDED_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 fn failure_delay(recent_failures: usize) -> Duration {
     let doublings = recent_failures.saturating_sub(FREE_FAILURES).min(16) as u32;
@@ -49,6 +50,16 @@ fn failure_delay(recent_failures: usize) -> Duration {
 pub struct LoginThrottle {
     pending: Arc<Semaphore>,
     clients: std::sync::Mutex<HashMap<IpAddr, Client>>,
+    warned: std::sync::Mutex<Option<Instant>>,
+}
+
+/// The unit an address is limited by. An IPv6 client usually holds a whole /64, so that
+/// is one client; IPv4-mapped addresses are their IPv4 address.
+fn rate_key(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
 }
 
 #[derive(Clone)]
@@ -74,7 +85,11 @@ impl Client {
 
 impl Default for LoginThrottle {
     fn default() -> Self {
-        LoginThrottle { pending: Arc::new(Semaphore::new(MAX_PENDING_LOGINS)), clients: Default::default() }
+        LoginThrottle {
+            pending: Arc::new(Semaphore::new(MAX_PENDING_LOGINS)),
+            clients: Default::default(),
+            warned: Default::default(),
+        }
     }
 }
 
@@ -92,13 +107,29 @@ impl LoginThrottle {
             let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
             let now = Instant::now();
             clients.retain(|_, c| c.is_tracked(now));
-            let state = clients.entry(address).or_insert_with(Client::new).clone();
+            let state = clients.entry(rate_key(address)).or_insert_with(Client::new).clone();
             let client = state.pending.try_acquire_owned().ok()?;
             let global = self.pending.clone().try_acquire_owned().ok()?;
             (state.failures, client, global)
         };
         Some(Attempt { failures: failures.lock_owned().await, _client: client, _global: global })
     }
+
+    /// Whether to log an unusable `X-Forwarded-For` now (clients can send any number).
+    fn may_warn(&self, now: Instant) -> bool {
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = warned.is_none_or(|t| now.duration_since(t) >= FORWARDED_WARNING_INTERVAL);
+        if due {
+            *warned = Some(now);
+        }
+        due
+    }
+}
+
+/// An `X-Forwarded-For` entry: `ip`, `ip:port` or `[v6]:port`.
+fn parse_forwarded(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    entry.parse::<IpAddr>().ok().or_else(|| entry.parse::<SocketAddr>().ok().map(|a| a.ip()))
 }
 
 impl Attempt {
@@ -113,20 +144,24 @@ impl Attempt {
 
 /// The address a login is rate-limited by: the peer, or behind a trusted proxy the last
 /// `X-Forwarded-For` entry (the one that proxy appended; earlier ones are client-supplied).
-fn client_address(settings: &Settings, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
-    let forwarded = settings.trusted_proxy.then(|| {
-        headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .next_back()
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit(',').next())
-            .and_then(|v| v.trim().parse().ok())
-    });
-    forwarded
-        .flatten()
-        .or_else(|| extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()))
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+fn client_address(st: &AppState, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
+    let peer =
+        extensions.get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    if !st.settings.trusted_proxy {
+        return peer;
+    }
+    let Some(value) = headers.get_all("x-forwarded-for").iter().next_back() else { return peer };
+    let forwarded = value.to_str().ok().and_then(|v| v.rsplit(',').next()).and_then(parse_forwarded);
+    forwarded.unwrap_or_else(|| {
+        if st.logins.may_warn(Instant::now()) {
+            tracing::warn!(
+                ?value,
+                %peer,
+                "unreadable X-Forwarded-For from the trusted proxy; rate-limiting by the peer address"
+            );
+        }
+        peer
+    })
 }
 
 /// Whether requests must authenticate. Any token ever created counts, so revoking the
@@ -297,6 +332,11 @@ fn unauthenticated(st: &AppState, headers: &HeaderMap, uri: &Uri) -> AppResult<R
 
 async fn authorize(st: &AppState, req: &Parts) -> AppResult<Option<Response>> {
     let (method, uri, headers) = (&req.method, &req.uri, &req.headers);
+    // Probes and load balancers address the server by IP. The response holds only the
+    // status and version, so it needs neither an allowed Host nor credentials.
+    if uri.path() == "/healthz" && matches!(*method, Method::GET | Method::HEAD) {
+        return Ok(None);
+    }
     let enforced = enforced(st).await?;
     // A DNS-rebinding page's Origin matches its Host. Without credentials it would have full
     // access, and it can send the SSO header itself, so in both cases only names that cannot
@@ -409,7 +449,7 @@ async fn login(
     Form(form): Form<LoginParams>,
 ) -> AppResult<Response> {
     let expected = password(&st)?;
-    let address = client_address(&st.settings, &headers, &extensions);
+    let address = client_address(&st, &headers, &extensions);
     let Some(attempt) = st.logins.enter(address).await else {
         let page = login_page(&form.next, Some("Too many sign-in attempts. Try again in a moment."))?;
         return Ok((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "5")], page).into_response());
@@ -451,6 +491,50 @@ mod tests {
         for (failures, ms) in [(1, 500), (5, 500), (6, 1000), (7, 2000), (9, 8000), (500, 8000)] {
             assert_eq!(failure_delay(failures), Duration::from_millis(ms), "{failures}");
         }
+    }
+
+    #[test]
+    fn forwarded_entries_parse_with_or_without_a_port() {
+        for (entry, ip) in [
+            ("192.0.2.1", "192.0.2.1"),
+            (" 192.0.2.1:5000 ", "192.0.2.1"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("[2001:db8::1]:443", "2001:db8::1"),
+        ] {
+            assert_eq!(parse_forwarded(entry), Some(ip.parse().unwrap()), "{entry}");
+        }
+        for bad in ["", "unknown", "_hidden", "192.0.2.1:x", "host.example:80"] {
+            assert_eq!(parse_forwarded(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn unparseable_forwarded_values_are_warned_about_once_a_minute() {
+        let throttle = LoginThrottle::default();
+        let start = Instant::now();
+        assert!(throttle.may_warn(start));
+        assert!(!throttle.may_warn(start + Duration::from_secs(59)));
+        assert!(throttle.may_warn(start + Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn ipv6_clients_share_a_limit_per_64() {
+        let throttle = LoginThrottle::default();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let current = throttle.enter(ip("2001:db8:0:1::1")).await.unwrap();
+        let mut waiting: Vec<_> = (2..=MAX_PENDING_PER_CLIENT)
+            .map(|n| Box::pin(throttle.enter(ip(&format!("2001:db8:0:1:{n}::{n}")))))
+            .collect();
+        for w in &mut waiting {
+            assert!(futures_util::poll!(w.as_mut()).is_pending(), "same /64, same queue");
+        }
+        assert!(throttle.enter(ip("2001:db8:0:1:ffff::1")).await.is_none());
+        assert!(throttle.enter(ip("2001:db8:0:2::1")).await.is_some(), "another /64");
+        // IPv4-mapped addresses (dual-stack listeners) stay separate clients.
+        let _first = throttle.enter(ip("::ffff:192.0.2.1")).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_millis(50), throttle.enter(ip("::ffff:192.0.2.2")));
+        assert!(second.await.unwrap().is_some());
+        drop(current);
     }
 
     #[tokio::test]

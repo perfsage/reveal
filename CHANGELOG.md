@@ -10,6 +10,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/) and align with
 - **Listening beyond the local machine needs authentication.** Set `PERFSAGE_ADMIN_PASSWORD` (or create a token, or configure an SSO proxy header), or set `REVEAL_INSECURE_NO_AUTH=true`. Docker and Compose users must add one of these or the container exits with an explanation. A `.env` copied from 2.0 contains `HOST=0.0.0.0`, so the same applies to it.
 - Reverse proxies must pass the original `Host` header: browser posts with a mismatching `Origin` are refused.
 - Without authentication, a loopback server answers only to `localhost`, `127.0.0.1` and `[::1]`; other `Host` names get `421`. A local reverse proxy needs `REVEAL_ALLOWED_HOSTS`.
+- `GET`/`HEAD /healthz` is exempt from the `Host` restriction.
 - With `REVEAL_TRUSTED_USER_HEADER` set, the same `Host` restriction applies to every request on any bind address: set `REVEAL_ALLOWED_HOSTS` to the public hostname.
 - New bundles use the `RVL2` format, which 2.0 cannot read; 2.1 still reads `RVL1`.
 

@@ -323,7 +323,7 @@ async fn without_auth_only_local_host_names_are_served() {
     for (method, path) in [
         (Method::GET, "/api/reports"),
         (Method::GET, "/"),
-        (Method::GET, "/healthz"),
+        (Method::POST, "/healthz"),
         (Method::GET, "/static/app.js"),
         (Method::POST, "/api/settings/ai-key"),
         (Method::DELETE, "/api/reports/x"),
@@ -522,4 +522,53 @@ async fn forwarded_addresses_are_used_only_behind_a_trusted_proxy() {
         let other = if trusted { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
         assert_eq!(all.5, other, "trusted={trusted}");
     }
+}
+
+#[tokio::test]
+async fn health_probes_may_use_any_host() {
+    let open = harness(|_| {}).await;
+    let sso = harness(|s| {
+        s.host = "0.0.0.0".into();
+        s.trusted_user_header = Some("x-forwarded-user".into());
+    })
+    .await;
+    for h in [&open, &sso] {
+        for method in [Method::GET, Method::HEAD] {
+            let r = h.send(method.clone(), "/healthz", &[("host", "10.42.0.7:8000")], "").await;
+            assert_eq!(r.status, StatusCode::OK, "{method}");
+        }
+        let body: serde_json::Value =
+            serde_json::from_str(&h.get("/healthz", &[("host", "10.42.0.7")]).await.text).unwrap();
+        let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["status", "version"], "nothing else is exposed to any host");
+        let r = h.send(Method::POST, "/healthz", &[("host", "10.42.0.7")], "").await;
+        assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST);
+        let r = h.get("/api/reports", &[("host", "10.42.0.7")]).await;
+        assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn forwarded_entries_may_carry_a_port() {
+    let h = harness(|s| {
+        s.admin_password = Some("pw".into());
+        s.trusted_proxy = true;
+    })
+    .await;
+    let wrong = |chain: &'static str| {
+        let h = &h;
+        async move { h.login("10.0.0.2", "nope", Some(chain)).await.status }
+    };
+    // One client behind changing source ports, then two others.
+    let all = tokio::join!(
+        wrong("192.0.2.1:1001"),
+        wrong("192.0.2.1:1002"),
+        wrong("192.0.2.1:1003"),
+        wrong("192.0.2.1"),
+        wrong("192.0.2.1:1005"),
+        wrong("192.0.2.2:1001"),
+        wrong("[2001:db8::1]:443"),
+    );
+    assert_eq!(all.4, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!((all.5, all.6), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
 }

@@ -130,6 +130,13 @@ impl Settings {
                             .into(),
                     });
                 }
+                if hosts.iter().any(|h| !h.starts_with('[') && h.matches(':').count() > 1) {
+                    return Err(ConfigError::Invalid {
+                        key: "REVEAL_ALLOWED_HOSTS",
+                        value: list,
+                        reason: "write IPv6 addresses in brackets, e.g. [2001:db8::1]".into(),
+                    });
+                }
                 hosts
             }
         };
@@ -243,6 +250,21 @@ mod tests {
             let v = vars(&[("PERFSAGE_SECRET", "s"), ("REVEAL_ALLOWED_HOSTS", bad)]);
             let e = Settings::from_map(&v).unwrap_err().to_string();
             assert!(e.contains("REVEAL_ALLOWED_HOSTS") && e.contains(bad), "{e}");
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_need_bracketed_ipv6() {
+        let load =
+            |v: &str| Settings::from_map(&vars(&[("PERFSAGE_SECRET", "s"), ("REVEAL_ALLOWED_HOSTS", v)]));
+        let ok = load("[2001:db8::1],[2001:db8::2]:8443,reveal.corp:8000").unwrap();
+        assert_eq!(ok.allowed_hosts.len(), 3);
+        for bad in ["2001:db8::1", "::1", "reveal.corp,fe80::1"] {
+            let e = load(bad).unwrap_err().to_string();
+            assert!(
+                e.contains("REVEAL_ALLOWED_HOSTS") && e.contains(bad) && e.contains("[2001:db8::1]"),
+                "{e}"
+            );
         }
     }
 

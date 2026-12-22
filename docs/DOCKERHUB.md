@@ -64,6 +64,10 @@ Open **http://localhost:8000** → upload a results file → explore charts → 
 | `REVEAL_ALLOWED_HOSTS` | — | **Yes** with an SSO header (public hostname); otherwise restricts an unauthenticated server |
 | `REVEAL_TRUSTED_PROXY` | `false` | No — behind a reverse proxy, rate-limit logins by `X-Forwarded-For` |
 
+`GET`/`HEAD /healthz` answers any `Host` (status and version only), for container and load-balancer health checks.
+
+Running open (`REVEAL_INSECURE_NO_AUTH=true`), even published only on `localhost`, lets any web page you visit reach Reveal through DNS rebinding: also set `REVEAL_ALLOWED_HOSTS=localhost`.
+
 API tokens: `docker exec perfsage-reveal reveal token create --name ci --scope ingest`. See [Securing Reveal](https://github.com/perfsage/reveal#securing-reveal).
 
 ---
