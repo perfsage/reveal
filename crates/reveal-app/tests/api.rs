@@ -1050,3 +1050,26 @@ async fn the_report_page_creates_lists_and_revokes_share_links() {
     assert!(bad.text().contains("expires_in_hours"), "{}", bad.text());
     assert_eq!(h.get("/api/reports/missing/shares").await.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_report_page_shows_the_uploaded_ci_gate_next_to_the_server_verdict() {
+    let h = harness().await;
+    let triple = ("shop", "peak", "staging");
+    let breached = r#"{"passed": false, "source": "perfsage.yaml", "slos": [{"name": "p95", "passed": false}, {"name": "errors", "passed": true}], "breaches": ["p95: p95 of all requests is 1702 ms, objective <= 100 ms"]}"#;
+    let failed = h.run_of("failed", triple, Some(breached)).await;
+    let page = h.get(&format!("/reports/{failed}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let html = page.text();
+    assert!(html.contains("CI gate breached"), "{html}");
+    assert!(html.contains("1 of 2 SLOs met"), "{html}");
+    assert!(html.contains("objective &lt;= 100 ms"), "breaches are listed, escaped: {html}");
+
+    let passed =
+        h.run_of("passed", triple, Some(r#"{"passed": true, "slos": "not a list", "breaches": 3}"#)).await;
+    let html = h.get(&format!("/reports/{passed}")).await.text();
+    assert!(html.contains("CI gate passed"), "{html}");
+    assert!(!html.contains("SLOs met"), "a malformed slos value is not counted: {html}");
+
+    let none = h.run_of("no gate", triple, None).await;
+    assert!(!h.get(&format!("/reports/{none}")).await.text().contains("CI gate"));
+}

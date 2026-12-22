@@ -279,6 +279,10 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .baseline-head .btn { margin-left: auto; }
 .baseline-deltas { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.5rem; }
 .baseline-none { margin: 0; }
+.gate-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; border-left: 4px solid var(--muted); }
+.gate-card.gate-passed { border-left-color: var(--ok); } .gate-card.gate-breached { border-left-color: var(--bad); }
+.gate-card.gate-passed strong { color: var(--ok); } .gate-card.gate-breached strong { color: var(--bad); }
+.gate-breaches { margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.9rem; }
 .shares-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; }
 .shares-card summary { cursor: pointer; }
 .share-form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; margin: 0.75rem 0; }

@@ -34,6 +34,15 @@
   {% with report_id = report.id, saved = run.saved, form = run.form, error = none, message = none %}{% include "partials/run_meta.html" %}{% endwith %}
 
 {% if ready %}
+  {% if report.gate %}{% set gate = report.gate %}
+  <section id="gate" class="card gate-card {% if gate.passed %}gate-passed{% else %}gate-breached{% endif %}" aria-label="CI gate">
+    <strong>CI gate {% if gate.passed %}passed{% else %}breached{% endif %}</strong>
+    <span class="muted small">{% if gate.source is string %}{{ gate.source }} · {% endif %}{% if gate.slos is sequence and gate.slos | length > 0 %}{{ gate.slos | selectattr("passed") | list | length }} of {{ gate.slos | length }} SLOs met · {% endif %}recorded when the run was uploaded; the verdict below uses this server's SLO settings</span>
+    {% if gate.breaches is sequence and gate.breaches | length > 0 %}
+    <ul class="gate-breaches">{% for b in gate.breaches %}<li>{{ b }}</li>{% endfor %}</ul>
+    {% endif %}
+  </section>
+  {% endif %}
   <div id="baseline" hx-get="/reports/{{ report.id }}/baseline" hx-trigger="load" hx-swap="outerHTML"></div>
   <div id="shares" hx-get="/reports/{{ report.id }}/shares" hx-trigger="load" hx-swap="outerHTML"></div>
   <script type="application/json" id="report-data">{{ report | tojson }}</script>
