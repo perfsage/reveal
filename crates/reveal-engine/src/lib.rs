@@ -8,4 +8,5 @@ pub mod ingest;
 pub mod model;
 pub mod parse;
 pub mod rollup;
+pub mod run;
 pub mod timeutil;
