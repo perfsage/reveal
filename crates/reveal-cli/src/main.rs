@@ -1,12 +1,16 @@
 mod gate;
+mod run_args;
 
 use clap::{Parser, Subcommand};
-use reveal_engine::analysis::{analyze, SloConfig};
+use reveal_engine::analysis::{analyze, Analysis, SloConfig};
 use reveal_engine::bundle;
 use reveal_engine::charts::{self, ChartQuery};
 use reveal_engine::gen::{write_to, GenSpec, Limit};
 use reveal_engine::ingest::{ingest_path, ingest_reader, IngestOptions, Progress};
 use reveal_engine::model::FormatKind;
+use reveal_engine::run::RunMetadata;
+use run_args::RunArgs;
+use serde::Serialize;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -95,6 +99,8 @@ enum Command {
         /// Write SLO results as JUnit XML.
         #[arg(long)]
         junit: Option<PathBuf>,
+        #[command(flatten)]
+        run: Box<RunArgs>,
     },
     /// Generate synthetic load-test output (for demos, tests and benchmarks).
     Gen {
@@ -135,6 +141,14 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .parse::<f64>()
         .map(|v| (v * mult) as u64)
         .map_err(|e| format!("invalid size {s:?}: {e}; expected e.g. 500MB or 20GB"))
+}
+
+/// `--json` output: the analysis plus the run metadata.
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    #[serde(flatten)]
+    analysis: &'a Analysis,
+    run: &'a RunMetadata,
 }
 
 /// What a finished command asks the process to do.
@@ -220,7 +234,9 @@ fn run(cli: Cli) -> Result<Outcome, String> {
             apdex_t,
             fail_on_breach,
             junit,
+            run,
         } => {
+            let run = run.resolve()?;
             let forced = match format {
                 Some(f) => Some(FormatKind::parse(&f).ok_or_else(|| format!("unknown format {f:?}"))?),
                 None => None,
@@ -267,7 +283,7 @@ fn run(cli: Cli) -> Result<Outcome, String> {
             let config = SloConfig { p90_ms, p99_ms, error_rate_pct, apdex_t };
             let analysis = analyze(r, &config);
             if json {
-                let text = serde_json::to_string_pretty(&analysis)
+                let text = serde_json::to_string_pretty(&JsonReport { analysis: &analysis, run: &run })
                     .map_err(|e| format!("serialising analysis to JSON: {e}"))?;
                 println!("{text}");
             }

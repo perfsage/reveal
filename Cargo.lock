@@ -1841,6 +1841,7 @@ dependencies = [
  "clap",
  "reveal-app",
  "reveal-engine",
+ "serde",
  "serde_json",
  "tempfile",
 ]
