@@ -3,7 +3,7 @@
 All notable changes to **PerfSage Reveal** are documented here.
 Version numbers follow [Semantic Versioning](https://semver.org/) and align with git tags (`v2.0.0`).
 
-## [2.1.0] — Unreleased
+## [2.1.0] — 2026-12-23
 
 ### Upgrading from 2.0
 - **The server binds `127.0.0.1` by default** (was `0.0.0.0`).
