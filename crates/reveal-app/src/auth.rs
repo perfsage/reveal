@@ -17,13 +17,63 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
+use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
 
 const COOKIE: &str = "reveal_session";
 const SESSION_SECS: u64 = 12 * 60 * 60;
-/// Slows down password guessing.
+const TOKEN_PREFIX: &str = "rvl_";
+/// Delay after a failed login; doubles once `FREE_FAILURES` fall inside `FAILURE_WINDOW`.
 const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(500);
+const MAX_LOGIN_DELAY: Duration = Duration::from_secs(8);
+const FREE_FAILURES: usize = 5;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// Attempts that may be queued, the one being checked included.
+const MAX_PENDING_LOGINS: usize = 8;
+
+fn failure_delay(recent_failures: usize) -> Duration {
+    let doublings = recent_failures.saturating_sub(FREE_FAILURES).min(16) as u32;
+    FAILED_LOGIN_DELAY.saturating_mul(1 << doublings).min(MAX_LOGIN_DELAY)
+}
+
+/// Server-wide login rate limit: attempts are checked one at a time and a failure holds
+/// the gate for its delay, so parallel guessing is no faster than serial guessing.
+pub struct LoginThrottle {
+    pending: Semaphore,
+    failures: Mutex<VecDeque<Instant>>,
+}
+
+impl Default for LoginThrottle {
+    fn default() -> Self {
+        LoginThrottle { pending: Semaphore::new(MAX_PENDING_LOGINS), failures: Mutex::default() }
+    }
+}
+
+/// The turn to check one password.
+pub struct Attempt<'a> {
+    failures: MutexGuard<'a, VecDeque<Instant>>,
+    _pending: SemaphorePermit<'a>,
+}
+
+impl LoginThrottle {
+    /// Waits for a turn; `None` when too many attempts are already waiting.
+    pub async fn enter(&self) -> Option<Attempt<'_>> {
+        let pending = self.pending.try_acquire().ok()?;
+        Some(Attempt { failures: self.failures.lock().await, _pending: pending })
+    }
+}
+
+impl Attempt<'_> {
+    /// Records the failure and serves its delay before the next attempt may start.
+    async fn failed(mut self) {
+        let now = Instant::now();
+        self.failures.retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
+        self.failures.push_back(now);
+        tokio::time::sleep(failure_delay(self.failures.len())).await;
+    }
+}
 
 /// Whether requests must authenticate. Any token ever created counts, so revoking the
 /// last one never re-opens the server.
@@ -64,9 +114,37 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+/// A bearer credential meant for Reveal. Other bearer tokens (an SSO proxy's ID token)
+/// are not ours to judge and are ignored.
+fn reveal_token(headers: &HeaderMap) -> Option<&str> {
     let (scheme, token) = header_str(headers, "authorization")?.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && token.starts_with(TOKEN_PREFIX)).then_some(token)
+}
+
+/// Splits `host[:port]`; `None` if it is not of that shape.
+fn split_host(host: &str) -> Option<(&str, Option<&str>)> {
+    let (name, port) = match host.find(']') {
+        Some(end) if host.starts_with('[') => host.split_at(end + 1),
+        _ => host.split_at(host.find(':').unwrap_or(host.len())),
+    };
+    if port.is_empty() {
+        return Some((name, None));
+    }
+    let digits = port.strip_prefix(':')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some((name, Some(digits)))
+}
+
+/// This machine's names, plus the allow-list (an entry without a port matches any port).
+fn host_allowed(host: &str, allowed: &[String]) -> bool {
+    let Some((name, _)) = split_host(host) else { return false };
+    ["localhost", "127.0.0.1", "[::1]"].iter().any(|local| name.eq_ignore_ascii_case(local))
+        || allowed.iter().any(|a| a.eq_ignore_ascii_case(host) || a.eq_ignore_ascii_case(name))
+}
+
+/// The host the request addresses (`Host`, or the authority under HTTP/2).
+fn request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
+    header_str(headers, "host").or_else(|| uri.authority().map(|a| a.as_str()))
 }
 
 /// Browsers send `Origin` on cross-site posts; it must name the host being addressed.
@@ -74,7 +152,7 @@ fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else { return true };
     let authority =
         origin.to_str().ok().and_then(|o| o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")));
-    let host = header_str(headers, "host").or_else(|| uri.authority().map(|a| a.as_str()));
+    let host = request_host(headers, uri);
     matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h))
 }
 
@@ -115,7 +193,7 @@ fn has_session(settings: &Settings, headers: &HeaderMap) -> AppResult<bool> {
 /// The scope the request's credentials grant. A bearer token, when sent, is the only
 /// credential considered. Sessions and the SSO header act as the single admin.
 async fn principal(st: &AppState, headers: &HeaderMap) -> AppResult<Option<Scope>> {
-    if let Some(token) = bearer_token(headers) {
+    if let Some(token) = reveal_token(headers) {
         return tokens::verify(&st.db, token).await;
     }
     let via_proxy = st
@@ -165,7 +243,23 @@ fn unauthenticated(st: &AppState, headers: &HeaderMap, uri: &Uri) -> AppResult<R
 
 async fn authorize(st: &AppState, req: &Parts) -> AppResult<Option<Response>> {
     let (method, uri, headers) = (&req.method, &req.uri, &req.headers);
-    if !is_safe(method) && bearer_token(headers).is_none() && !same_origin(headers, uri) {
+    let enforced = enforced(st).await?;
+    // Without credentials, a DNS-rebinding page (whose Origin matches its Host) would have
+    // full access, so only names that cannot be rebound are served.
+    let settings = &st.settings;
+    if !enforced && (is_loopback(&settings.host) || !settings.allowed_hosts.is_empty()) {
+        let host = request_host(headers, uri).unwrap_or_default();
+        if !host_allowed(host, &settings.allowed_hosts) {
+            return Ok(Some(detail(
+                StatusCode::MISDIRECTED_REQUEST,
+                format!(
+                    "Host {host:?} refused: without authentication Reveal answers only to localhost, 127.0.0.1 and [::1]. \
+                     Add the name to REVEAL_ALLOWED_HOSTS or configure authentication"
+                ),
+            )));
+        }
+    }
+    if !is_safe(method) && reveal_token(headers).is_none() && !same_origin(headers, uri) {
         return Ok(Some(detail(
             StatusCode::FORBIDDEN,
             format!(
@@ -175,7 +269,7 @@ async fn authorize(st: &AppState, req: &Parts) -> AppResult<Option<Response>> {
             ),
         )));
     }
-    if is_open(uri.path()) || !enforced(st).await? {
+    if is_open(uri.path()) || !enforced {
         return Ok(None);
     }
     let Some(scope) = principal(st, headers).await? else {
@@ -237,7 +331,10 @@ fn password(st: &AppState) -> AppResult<&str> {
 }
 
 fn session_cookie(value: &str, max_age: u64, headers: &HeaderMap) -> AppResult<HeaderValue> {
-    let secure = if header_str(headers, "x-forwarded-proto") == Some("https") { "; Secure" } else { "" };
+    let https = header_str(headers, "x-forwarded-proto")
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"));
+    let secure = if https { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
     ))
@@ -255,10 +352,14 @@ async fn login(
     Form(form): Form<LoginParams>,
 ) -> AppResult<Response> {
     let expected = password(&st)?;
+    let Some(attempt) = st.logins.enter().await else {
+        let page = login_page(&form.next, Some("Too many sign-in attempts. Try again in a moment."))?;
+        return Ok((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "5")], page).into_response());
+    };
     let matches = Sha256::digest(form.password.as_bytes()).ct_eq(&Sha256::digest(expected.as_bytes()));
     if !bool::from(matches) {
         tracing::warn!("failed admin login");
-        tokio::time::sleep(FAILED_LOGIN_DELAY).await;
+        attempt.failed().await;
         return Ok(
             (StatusCode::UNAUTHORIZED, login_page(&form.next, Some("Wrong password."))?).into_response()
         );
@@ -278,4 +379,28 @@ async fn logout(headers: HeaderMap) -> AppResult<Response> {
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/login", get(login_form).post(login)).route("/logout", post(logout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_logins_back_off_exponentially_up_to_a_cap() {
+        for (failures, ms) in [(1, 500), (5, 500), (6, 1000), (7, 2000), (9, 8000), (500, 8000)] {
+            assert_eq!(failure_delay(failures), Duration::from_millis(ms), "{failures}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_bounded_number_of_attempts_may_wait() {
+        let throttle = LoginThrottle::default();
+        let current = throttle.enter().await.unwrap();
+        let mut waiting: Vec<_> = (1..MAX_PENDING_LOGINS).map(|_| Box::pin(throttle.enter())).collect();
+        for w in &mut waiting {
+            assert!(futures_util::poll!(w.as_mut()).is_pending(), "one attempt is evaluated at a time");
+        }
+        assert!(throttle.enter().await.is_none(), "the queue is full");
+        drop(current);
+    }
 }

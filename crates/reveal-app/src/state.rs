@@ -1,5 +1,6 @@
 //! Shared application state.
 
+use crate::auth::LoginThrottle;
 use crate::cache::ReportCache;
 use crate::config::Settings;
 use crate::db::Db;
@@ -16,6 +17,7 @@ pub struct Inner {
     pub jobs: Jobs,
     pub sessions: Sessions,
     pub cache: ReportCache,
+    pub logins: LoginThrottle,
     pub http: reqwest::Client,
 }
 
@@ -37,6 +39,7 @@ impl AppState {
             jobs: Jobs::default(),
             sessions: Sessions::default(),
             cache: ReportCache::default(),
+            logins: LoginThrottle::default(),
             http,
         })))
     }

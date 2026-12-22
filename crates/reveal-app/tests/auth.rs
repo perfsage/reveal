@@ -23,6 +23,7 @@ fn settings(dir: &std::path::Path) -> Settings {
         admin_password: None,
         trusted_user_header: None,
         insecure_no_auth: false,
+        allowed_hosts: Vec::new(),
     }
 }
 
@@ -55,6 +56,9 @@ impl Resp {
 impl Harness {
     async fn send(&self, method: Method, uri: &str, headers: &[(&str, &str)], body: &str) -> Resp {
         let mut req = Request::builder().method(method).uri(uri);
+        if !headers.iter().any(|(k, _)| *k == "host") {
+            req = req.header("host", "localhost:8000");
+        }
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -291,4 +295,107 @@ async fn a_trusted_proxy_header_authenticates() {
     assert!(page.text.contains("PERFSAGE_ADMIN_PASSWORD"), "no login form to send them to: {}", page.text);
     let r = h.get("/api/reports", &[("x-user", "ana")]).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn without_auth_only_local_host_names_are_served() {
+    let h = harness(|_| {}).await;
+    let rebound = [("host", "evil.example:8000"), ("origin", "http://evil.example:8000"), FORM];
+    for (method, path) in [
+        (Method::GET, "/api/reports"),
+        (Method::GET, "/"),
+        (Method::GET, "/healthz"),
+        (Method::GET, "/static/app.js"),
+        (Method::POST, "/api/settings/ai-key"),
+        (Method::DELETE, "/api/reports/x"),
+    ] {
+        let r = h.send(method.clone(), path, &rebound, "provider=openai&api_key=sk-evil").await;
+        assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST, "{method} {path}: {}", r.text);
+        assert!(r.text.contains("evil.example") && r.text.contains("REVEAL_ALLOWED_HOSTS"), "{}", r.text);
+    }
+    assert_eq!(h.st.db.setting("openai_key").await.unwrap(), None);
+    for host in ["localhost", "LocalHost:8000", "127.0.0.1", "127.0.0.1:8000", "[::1]", "[::1]:8000"] {
+        assert_eq!(h.get("/api/reports", &[("host", host)]).await.status, StatusCode::OK, "{host}");
+    }
+    for host in
+        ["", "localhost.evil.example", "127.0.0.1.evil.example", "localhost:x", "[::1]evil", "127.0.0.2"]
+    {
+        let r = h.get("/api/reports", &[("host", host)]).await;
+        assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST, "{host:?}");
+    }
+    let no_host =
+        h.app.clone().oneshot(Request::get("/api/reports").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(no_host.status(), StatusCode::MISDIRECTED_REQUEST);
+}
+
+#[tokio::test]
+async fn allowed_hosts_admit_a_reverse_proxy_name() {
+    let h = harness(|s| s.allowed_hosts = vec!["reveal.corp".into(), "perf.corp:8443".into()]).await;
+    for (host, status) in [
+        ("reveal.corp", StatusCode::OK),
+        ("Reveal.Corp:9000", StatusCode::OK),
+        ("perf.corp:8443", StatusCode::OK),
+        ("perf.corp:9000", StatusCode::MISDIRECTED_REQUEST),
+        ("localhost", StatusCode::OK),
+        ("evil.example", StatusCode::MISDIRECTED_REQUEST),
+    ] {
+        assert_eq!(h.get("/api/reports", &[("host", host)]).await.status, status, "{host}");
+    }
+    // With auth enforced the credentials decide, not the host name.
+    let h = harness(|s| s.admin_password = Some("pw".into())).await;
+    let r = h.get("/api/reports", &[("host", "reveal.corp")]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn only_reveal_tokens_count_as_bearer_credentials() {
+    let h = harness(|s| s.trusted_user_header = Some("x-forwarded-user".into())).await;
+    let proxy = [("x-forwarded-user", "ana"), ("authorization", "Bearer eyJhbGciOi.id.token")];
+    assert_eq!(h.get("/api/reports", &proxy).await.status, StatusCode::OK, "the SSO header applies");
+    let csrf = [proxy[0], proxy[1], ("origin", "http://evil.example"), FORM];
+    let r = h.send(Method::POST, "/api/settings/slo", &csrf, "p90_ms=10").await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a foreign token earns no Origin exemption");
+    let bad = [("x-forwarded-user", "ana"), ("authorization", "Bearer rvl_nope_nope")];
+    assert_eq!(h.get("/api/reports", &bad).await.status, StatusCode::UNAUTHORIZED);
+    let alone = [("authorization", "Bearer eyJhbGciOi.id.token")];
+    assert_eq!(h.get("/api/reports", &alone).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn parallel_wrong_passwords_are_delayed_one_after_another() {
+    let h = harness(|s| s.admin_password = Some("pw".into())).await;
+    let wrong = || h.send(Method::POST, "/login", &[FORM], "password=nope");
+    let started = std::time::Instant::now();
+    let (a, b, c) = tokio::join!(wrong(), wrong(), wrong());
+    for r in [a, b, c] {
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1500), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn the_cookie_is_secure_when_the_first_forwarded_proto_is_https() {
+    let h = harness(|s| s.admin_password = Some("pw".into())).await;
+    for (proto, secure) in [("HTTPS", true), (" https , http", true), ("http, https", false), ("", false)] {
+        let r = h.send(Method::POST, "/login", &[FORM, ("x-forwarded-proto", proto)], "password=pw").await;
+        assert_eq!(r.header("set-cookie").contains("; Secure"), secure, "{proto:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_exposed_sso_header_only_server_warns_at_startup() {
+    use reveal_app::app::check_bind;
+    let dir = tempfile::tempdir().unwrap();
+    let st = build_state(settings(dir.path())).await.unwrap();
+    let mut s = settings(dir.path());
+    s.host = "0.0.0.0".into();
+    s.trusted_user_header = Some("x-forwarded-user".into());
+    let warnings = check_bind(&s, &st.db).await.unwrap().join(" ");
+    assert!(warnings.contains("x-forwarded-user") && warnings.contains("only network path"), "{warnings}");
+    assert!(warnings.contains("strip"), "{warnings}");
+    s.admin_password = Some("pw".into());
+    assert!(check_bind(&s, &st.db).await.unwrap().is_empty());
+    s.admin_password = None;
+    s.host = "127.0.0.1".into();
+    assert!(check_bind(&s, &st.db).await.unwrap().is_empty());
 }

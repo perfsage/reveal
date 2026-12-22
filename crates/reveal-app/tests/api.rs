@@ -33,6 +33,7 @@ async fn harness_chrome(max_upload: u64, chrome_bin: Option<&str>) -> Harness {
         admin_password: None,
         trusted_user_header: None,
         insecure_no_auth: false,
+        allowed_hosts: Vec::new(),
     };
     let st = build_state(settings).await.unwrap();
     Harness { app: router(st), _dir: dir }
@@ -64,7 +65,8 @@ impl Resp {
 }
 
 impl Harness {
-    async fn send(&self, req: Request<Body>) -> Resp {
+    async fn send(&self, mut req: Request<Body>) -> Resp {
+        req.headers_mut().entry("host").or_insert_with(|| "localhost".parse().unwrap());
         let res = self.app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
@@ -487,8 +489,8 @@ async fn pages_render_for_every_report_state() {
 #[tokio::test]
 async fn static_assets_are_cached_and_unknown_routes_are_404() {
     let h = harness().await;
-    let first =
-        h.app.clone().oneshot(Request::get("/static/app.js").body(Body::empty()).unwrap()).await.unwrap();
+    let request = Request::get("/static/app.js").header("host", "localhost").body(Body::empty()).unwrap();
+    let first = h.app.clone().oneshot(request).await.unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     assert!(first.headers()["content-type"].to_str().unwrap().contains("javascript"));
     let etag = first.headers()["etag"].to_str().unwrap().to_string();

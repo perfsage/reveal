@@ -29,6 +29,8 @@ pub struct Settings {
     pub trusted_user_header: Option<String>,
     /// Allow a non-loopback bind without authentication (`REVEAL_INSECURE_NO_AUTH`).
     pub insecure_no_auth: bool,
+    /// Extra `Host` names served while authentication is off (`REVEAL_ALLOWED_HOSTS`), lower-case.
+    pub allowed_hosts: Vec<String>,
 }
 
 /// `.env` (without overriding real variables) merged with the process environment.
@@ -113,6 +115,26 @@ impl Settings {
                 Some(v.to_ascii_lowercase())
             }
         };
+        let allowed_hosts = match get("REVEAL_ALLOWED_HOSTS") {
+            None => Vec::new(),
+            Some(list) => {
+                let hosts: Vec<String> = list
+                    .split(',')
+                    .map(|h| h.trim().to_ascii_lowercase())
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                let name_char = |c: char| c.is_ascii_alphanumeric() || "-._:[]".contains(c);
+                if !hosts.iter().all(|h| h.chars().all(name_char)) {
+                    return Err(ConfigError::Invalid {
+                        key: "REVEAL_ALLOWED_HOSTS",
+                        value: list,
+                        reason: "use a comma-separated list of host or host:port, without scheme or path"
+                            .into(),
+                    });
+                }
+                hosts
+            }
+        };
         Ok(Settings {
             debug: matches!(get("DEBUG").as_deref(), Some("1" | "true" | "True" | "TRUE")),
             database_url: get("DATABASE_URL").unwrap_or_else(|| DEFAULT_DATABASE_URL.into()),
@@ -125,6 +147,7 @@ impl Settings {
             admin_password: get("PERFSAGE_ADMIN_PASSWORD"),
             trusted_user_header,
             insecure_no_auth,
+            allowed_hosts,
         })
     }
 
@@ -206,6 +229,21 @@ mod tests {
             let e =
                 Settings::from_map(&vars(&[("PERFSAGE_SECRET", "s"), (key, value)])).unwrap_err().to_string();
             assert!(e.contains(key) && e.contains(value), "{e}");
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_are_a_validated_comma_list() {
+        let s = Settings::from_map(&vars(&[
+            ("PERFSAGE_SECRET", "s"),
+            ("REVEAL_ALLOWED_HOSTS", " Reveal.corp , perf.corp:8443,,"),
+        ]))
+        .unwrap();
+        assert_eq!(s.allowed_hosts, ["reveal.corp", "perf.corp:8443"]);
+        for bad in ["http://reveal.corp", "a b", "reveal.corp/x", "*"] {
+            let v = vars(&[("PERFSAGE_SECRET", "s"), ("REVEAL_ALLOWED_HOSTS", bad)]);
+            let e = Settings::from_map(&v).unwrap_err().to_string();
+            assert!(e.contains("REVEAL_ALLOWED_HOSTS") && e.contains(bad), "{e}");
         }
     }
 

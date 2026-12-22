@@ -80,15 +80,35 @@ async fn shutdown_signal() {
     tokio::select! { () = ctrl_c => {}, () = term => {} }
 }
 
-/// Refuses to expose an unauthenticated server beyond this machine.
-pub async fn check_bind(settings: &Settings, db: &Db) -> Result<(), String> {
-    if is_loopback(&settings.host)
-        || settings.insecure_no_auth
+/// Refuses to expose an unauthenticated server beyond this machine; returns the warnings
+/// to log for an exposed configuration that is allowed but risky.
+pub async fn check_bind(settings: &Settings, db: &Db) -> Result<Vec<String>, String> {
+    if is_loopback(&settings.host) {
+        return Ok(Vec::new());
+    }
+    let has_token =
+        tokens::has_active_token(db).await.map_err(|e| format!("checking for API tokens: {e}"))?;
+    let mut warnings = Vec::new();
+    if settings.insecure_no_auth {
+        warnings.push(
+            "REVEAL_INSECURE_NO_AUTH is set: authentication is not required by the bind check".to_string(),
+        );
+    }
+    if let Some(header) = &settings.trusted_user_header {
+        if settings.admin_password.is_none() && !has_token {
+            warnings.push(format!(
+                "only the SSO header {header:?} protects {host}: the proxy must be the only network path to this \
+                 port and must strip client-supplied copies of the header, or anyone can sign in as admin",
+                host = settings.host
+            ));
+        }
+    }
+    if settings.insecure_no_auth
         || settings.admin_password.is_some()
         || settings.trusted_user_header.is_some()
-        || tokens::has_active_token(db).await.map_err(|e| format!("checking for API tokens: {e}"))?
+        || has_token
     {
-        return Ok(());
+        return Ok(warnings);
     }
     Err(format!(
         "refusing to listen on {host}:{port} without authentication: anyone who can reach it could read and delete reports. \
@@ -105,9 +125,8 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
     init_tracing(settings.debug);
     let addr = format!("{}:{}", settings.host, settings.port);
     // Checked before `build_state`, which marks unfinished jobs as failed.
-    check_bind(&settings, &open_db(&settings.database_path()).await?).await?;
-    if !is_loopback(&settings.host) && settings.insecure_no_auth {
-        tracing::warn!(%addr, "REVEAL_INSECURE_NO_AUTH is set: authentication is not required by the bind check");
+    for warning in check_bind(&settings, &open_db(&settings.database_path()).await?).await? {
+        tracing::warn!(%addr, "{warning}");
     }
     let bind = (settings.host.trim_start_matches('[').trim_end_matches(']').to_string(), settings.port);
     let st = build_state(settings).await?;
