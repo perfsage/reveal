@@ -888,3 +888,123 @@ async fn stored_metadata_maps_back_to_a_conforming_run_context() {
     assert_eq!(sources["ci.url"], "manual");
     assert_eq!(sources["release.git_sha"], "flag");
 }
+
+impl Harness {
+    /// A ready report of `project`/`scenario`/`environment`, with an optional CI gate.
+    async fn run_of(&self, name: &str, triple: (&str, &str, &str), gate: Option<&str>) -> String {
+        let mut fields =
+            vec![("name", name), ("project", triple.0), ("scenario", triple.1), ("environment", triple.2)];
+        if let Some(g) = gate {
+            fields.push(("gate", g));
+        }
+        let up = self.upload("run.jtl", &jtl(3_000), &fields).await;
+        assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+        let job = self.finish(up.json()["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "done", "{job}");
+        up.json()["report_id"].as_str().unwrap().to_string()
+    }
+}
+
+const PASSED: &str = r#"{"passed": true, "source": "perfsage.yaml", "slos": []}"#;
+const FAILED: &str =
+    r#"{"passed": false, "source": "perfsage.yaml", "slos": [{"name": "p95", "passed": false}]}"#;
+
+#[tokio::test]
+async fn baseline_is_the_last_passing_run_of_the_same_project_scenario_and_environment() {
+    let h = harness().await;
+    let triple = ("shop", "peak", "staging");
+    let first = h.run_of("first", triple, Some(PASSED)).await;
+    let _failed = h.run_of("failed", triple, Some(FAILED)).await;
+    let _other_env = h.run_of("other env", ("shop", "peak", "prod"), Some(PASSED)).await;
+    let _other_scenario = h.run_of("other scenario", ("shop", "soak", "staging"), Some(PASSED)).await;
+    let strict = h.run_of("strict slo", triple, None).await;
+    let r = h.json_req(Method::PATCH, &format!("/api/reports/{strict}"), json!({"slo": {"p99_ms": 1}})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let latest = h.run_of("latest", triple, Some(PASSED)).await;
+
+    let b = h.get(&format!("/api/reports/{latest}/baseline")).await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.text());
+    let b = b.json();
+    assert_eq!(b["baseline"]["id"], first.as_str(), "{b}");
+    assert_eq!(b["baseline"]["passed_by"], "gate");
+    assert_eq!(b["criteria"], json!({"project": "shop", "scenario": "peak", "environment": "staging"}));
+    assert_eq!(b["comparison"]["overall"].as_array().unwrap().len(), 7);
+    assert!(b["comparison"]["summary"]["regressions"].is_u64());
+    assert_eq!(b["reason"], Value::Null);
+
+    // Without a recorded gate, the server's own SLO check decides.
+    let plain = h.run_of("plain", triple, None).await;
+    let lenient = json!({"slo": {"p90_ms": 1e6, "p99_ms": 1e6, "error_rate_pct": 50}});
+    let r = h.json_req(Method::PATCH, &format!("/api/reports/{plain}"), lenient).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let b = h.get(&format!("/api/reports/{plain}/baseline")).await.json();
+    assert_eq!(b["baseline"]["id"], latest.as_str());
+    let after_plain = h.run_of("after plain", triple, Some(FAILED)).await;
+    let b = h.get(&format!("/api/reports/{after_plain}/baseline")).await.json();
+    assert_eq!(b["baseline"]["id"], plain.as_str(), "{b}");
+    assert_eq!(b["baseline"]["passed_by"], "slo");
+
+    let none = h.get(&format!("/api/reports/{first}/baseline")).await.json();
+    assert_eq!(none["baseline"], Value::Null);
+    assert_eq!(none["comparison"], Value::Null);
+    let reason = none["reason"].as_str().unwrap();
+    assert!(reason.contains("no earlier passing run") && reason.contains("shop"), "{reason}");
+
+    let bare = h.ready_report(500).await;
+    let none = h.get(&format!("/api/reports/{bare}/baseline")).await.json();
+    assert!(none["reason"].as_str().unwrap().contains("project"), "{none}");
+    assert_eq!(h.get("/api/reports/missing/baseline").await.status, StatusCode::NOT_FOUND);
+
+    // The recorded gate is part of the report.
+    let rep = h.get(&format!("/api/reports/{first}")).await.json();
+    assert_eq!(rep["gate"]["passed"], true, "{rep}");
+
+    // UI: the report page loads the baseline panel, the compare page preselects it.
+    let page = h.get(&format!("/reports/{latest}")).await.text();
+    assert!(page.contains(&format!("/reports/{latest}/baseline")), "report page links the baseline panel");
+    let panel = h.get(&format!("/reports/{latest}/baseline")).await;
+    assert_eq!(panel.status, StatusCode::OK);
+    let panel = panel.text();
+    assert!(
+        panel.contains("first") && panel.contains(&format!("/compare?a={first}&amp;b={latest}")),
+        "{panel}"
+    );
+    let none_panel = h.get(&format!("/reports/{first}/baseline")).await.text();
+    assert!(none_panel.contains("no earlier passing run"), "{none_panel}");
+    let cmp = h.get(&format!("/compare?b={latest}")).await.text();
+    assert!(cmp.contains(&format!("<option value=\"{first}\" selected>")), "baseline preselected as A");
+}
+
+#[tokio::test]
+async fn gate_must_be_a_json_object_with_a_boolean_passed() {
+    let h = harness().await;
+    for bad in ["[1]", r#"{"passed": "yes"}"#, "{}", "not json"] {
+        let up = h.upload("run.jtl", &jtl(300), &[("gate", bad)]).await;
+        assert_eq!(up.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", up.text());
+        assert!(up.json()["detail"].as_str().unwrap().contains("gate"), "{}", up.text());
+    }
+    let late = h.upload_to_trailing("run.jtl", &jtl(300), &[("gate", PASSED)]).await;
+    assert_eq!(late.status, StatusCode::ACCEPTED, "{}", late.text());
+    let id = late.json()["report_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/api/reports/{id}")).await.json()["gate"]["source"], "perfsage.yaml");
+
+    let data = jtl(300);
+    let s = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "s.jtl", "size": data.len(), "gate": {"passed": false, "source": "flags"}}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.text());
+    let id = s.json()["report_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/api/reports/{id}")).await.json()["gate"]["passed"], false);
+    let bad = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "s.jtl", "size": 10, "gate": true}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
+}

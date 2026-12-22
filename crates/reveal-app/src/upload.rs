@@ -3,6 +3,7 @@
 //! No raw upload is ever written to disk — bytes flow straight into the ingest
 //! pipeline, so peak disk use is the size of the (small) report bundle.
 
+use crate::baseline::parse_gate;
 use crate::error::{AppError, AppResult};
 use crate::jobs::{spawn_ingest, IngestSpec, Snapshot, UploadTx};
 use crate::metadata::MetadataInput;
@@ -66,6 +67,8 @@ struct Options {
     name: Option<String>,
     forced: Option<FormatKind>,
     mapping: Option<GenericMapping>,
+    /// Validated CI gate document.
+    gate: Option<String>,
 }
 
 /// Removes a report whose upload was rejected after it had been created.
@@ -143,6 +146,9 @@ async fn begin(
         st.db.delete_report(&report.id).await?;
         return Err(e);
     }
+    if let Some(gate) = &opts.gate {
+        st.db.set_gate(&report.id, Some(gate)).await?;
+    }
     let job = st.db.create_job(&report.id).await?;
     let tx = spawn_ingest(
         st,
@@ -176,11 +182,12 @@ async fn upload_file(
     {
         check_size(&st, len)?;
     }
-    let mut opts = Options { name: None, forced: None, mapping: None };
+    let mut opts = Options { name: None, forced: None, mapping: None, gate: None };
     let mut started: Option<Started> = None;
     let mut sent: u64 = 0;
     let mut input = MetadataInput::new(query);
     let mut late_metadata = false;
+    let mut late_gate: Option<String> = None;
     // Finished only after every part was read and accepted.
     let mut upload: Option<UploadTx> = None;
 
@@ -202,6 +209,8 @@ async fn upload_file(
                 }
                 "format" => opts.forced = parse_format(&text)?,
                 "mapping" => opts.mapping = parse_mapping(&text)?,
+                "gate" if started.is_some() => late_gate = Some(text),
+                "gate" => opts.gate = Some(parse_gate(&text)?),
                 other => {
                     if MetadataInput::accepts(other) {
                         input.field(other, text);
@@ -283,10 +292,16 @@ async fn upload_file(
     }
 
     let started = started.ok_or_else(|| AppError::BadRequest("Multipart body has no 'file' part".into()))?;
-    if late_metadata {
-        let applied = match input.resolve() {
-            Ok(meta) => st.db.set_run_metadata(&started.report_id, &meta).await,
-            Err(e) => Err(e),
+    if late_metadata || late_gate.is_some() {
+        let applied = match (input.resolve(), late_gate.as_deref().map(parse_gate).transpose()) {
+            (Ok(meta), Ok(gate)) => match st.db.set_run_metadata(&started.report_id, &meta).await {
+                Ok(()) => match gate {
+                    Some(g) => st.db.set_gate(&started.report_id, Some(&g)).await,
+                    None => Ok(()),
+                },
+                Err(e) => Err(e),
+            },
+            (Err(e), _) | (_, Err(e)) => Err(e),
         };
         if let Err(e) = applied {
             drop(upload);
@@ -327,7 +342,8 @@ async fn paste(
             "Pasted content does not look like a valid log/CSV/JSON/XML document".into(),
         ));
     }
-    let opts = Options { name: form.name, forced: None, mapping: None };
+    let gate = form.rest.get("gate").map(|g| parse_gate(g)).transpose()?;
+    let opts = Options { name: form.name, forced: None, mapping: None, gate };
     let len = form.content.len() as u64;
     let mut input = MetadataInput::new(query);
     for (k, v) in form.rest {
@@ -395,6 +411,8 @@ struct NewSession {
     mapping: Option<GenericMapping>,
     tags: Option<Value>,
     run_context: Option<Box<RawValue>>,
+    /// The CI gate verdict: an object (or its JSON text) with a boolean `passed`.
+    gate: Option<Value>,
 }
 
 /// Metadata of a session body: text fields are strings, `tags` an object (or its JSON
@@ -466,6 +484,11 @@ async fn session_create(
             None => None,
         },
         mapping: body.mapping,
+        gate: body
+            .gate
+            .as_ref()
+            .map(|g| parse_gate(&g.as_str().map_or_else(|| g.to_string(), str::to_string)))
+            .transpose()?,
     };
     let (started, tx) = begin(&st, &opts, &body.filename, body.size, Some(body.size), &meta).await?;
     let id = uuid::Uuid::new_v4().to_string();

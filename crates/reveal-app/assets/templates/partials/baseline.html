@@ -1,0 +1,19 @@
+<section id="baseline" class="card baseline-card" aria-label="Baseline">
+  {% if baseline %}
+  <div class="baseline-head">
+    <strong>Baseline</strong>
+    <a href="/reports/{{ baseline.id }}">{{ baseline.name }}</a>
+    <span class="muted small">{{ baseline.created_at | datetime_h }}{% if baseline.release_version %} · release {{ baseline.release_version }}{% endif %} · passed its {% if baseline.passed_by == "gate" %}CI gate{% else %}SLO check{% endif %}</span>
+    <a class="btn btn-outline btn-sm" href="/compare?a={{ baseline.id }}&amp;b={{ report_id }}">Compare with baseline</a>
+  </div>
+  <div class="baseline-deltas">
+    {% for m in comparison.overall if m.key in ["p95", "p99", "error_rate", "throughput"] %}
+    <span class="chip"><span class="muted">{{ m.label }}</span> {{ m.b | round(2 if m.unit == "%" else 1) }}&nbsp;{{ m.unit }}
+      <span class="delta {{ m.status }}" title="Baseline: {{ m.a | round(2 if m.unit == '%' else 1) }} {{ m.unit }}">{% if m.delta_pct is none %}–{% else %}{% if m.delta_pct > 0 %}+{% endif %}{{ m.delta_pct }}%{% endif %}</span></span>
+    {% endfor %}
+    <span class="muted small">{{ comparison.summary.regressions }} overall regression{% if comparison.summary.regressions != 1 %}s{% endif %} · {{ comparison.summary.label_regressions }} label{% if comparison.summary.label_regressions != 1 %}s{% endif %} regressed</span>
+  </div>
+  {% else %}
+  <p class="muted small baseline-none"><strong>Baseline:</strong> {{ reason }}.</p>
+  {% endif %}
+</section>

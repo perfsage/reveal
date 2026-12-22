@@ -1,6 +1,7 @@
 //! JSON/SSE API: reports, charts, jobs, settings and AI.
 
 use crate::ai;
+use crate::baseline;
 use crate::cache::Loaded;
 use crate::crypto::encrypt_key;
 use crate::db::{iso_opt, JobRow, ListQuery, ReportRow, ReportStatus, SortKey};
@@ -17,6 +18,7 @@ use axum_extra::extract::Query;
 use futures_util::stream::{self, Stream};
 use reveal_engine::analysis::SloConfig;
 use reveal_engine::charts::{self, ChartError, ChartQuery};
+use reveal_engine::compare;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -32,6 +34,7 @@ pub fn router() -> Router<AppState> {
         .route("/reports/{id}", get(get_report).patch(patch_report).delete(delete_report))
         .route("/reports/{id}/metadata", get(metadata::get_metadata).patch(metadata::patch_metadata))
         .route("/reports/{id}/analysis", get(analysis))
+        .route("/reports/{id}/baseline", get(baseline))
         .route("/reports/{id}/labels", get(labels))
         .route("/reports/{id}/rejected", get(rejected))
         .route("/reports/{id}/charts", get(chart_catalog))
@@ -137,6 +140,16 @@ fn tags_json(r: &ReportRow) -> Value {
     }
 }
 
+fn gate_json(r: &ReportRow) -> Value {
+    match baseline::gate(r) {
+        Ok(g) => g.unwrap_or(Value::Null),
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable gate; listing the report without it");
+            Value::Null
+        }
+    }
+}
+
 pub fn report_json(r: &ReportRow) -> Value {
     let format_display = r
         .format
@@ -171,6 +184,7 @@ pub fn report_json(r: &ReportRow) -> Value {
         "ci_build_url": r.ci_build_url,
         "branch": r.branch,
         "tags": tags_json(r),
+        "gate": gate_json(r),
     })
 }
 
@@ -478,42 +492,6 @@ async fn rejected(State(st): State<AppState>, Path(id): Path<String>) -> AppResu
 
 // ---- run comparison ------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum Kind {
-    /// Milliseconds; lower is better; changes under 5 ms are noise.
-    Latency,
-    /// Percent of requests; lower is better; compared in percentage points.
-    ErrorRate,
-    /// Requests per second; higher is better.
-    Throughput,
-}
-
-/// `regressed`, `improved` or `same` for the change from `a` (baseline) to `b`.
-fn judge(kind: Kind, a: f64, b: f64) -> &'static str {
-    let pct = if a.abs() > f64::EPSILON { (b - a) / a * 100.0 } else { 0.0 };
-    match kind {
-        Kind::Latency if pct > 10.0 && b - a >= 5.0 => "regressed",
-        Kind::Latency if pct < -10.0 && a - b >= 5.0 => "improved",
-        Kind::ErrorRate if b - a >= 0.5 => "regressed",
-        Kind::ErrorRate if a - b >= 0.5 => "improved",
-        Kind::Throughput if pct < -10.0 => "regressed",
-        Kind::Throughput if pct > 10.0 => "improved",
-        _ => "same",
-    }
-}
-
-fn delta_pct(a: f64, b: f64) -> Value {
-    if a.abs() > f64::EPSILON {
-        json!(((b - a) / a * 1000.0).round() / 10.0)
-    } else {
-        Value::Null
-    }
-}
-
-fn metric(key: &str, label: &str, unit: &str, kind: Kind, a: f64, b: f64) -> Value {
-    json!({"key": key, "label": label, "unit": unit, "a": a, "b": b, "delta_pct": delta_pct(a, b), "status": judge(kind, a, b)})
-}
-
 #[derive(Deserialize)]
 struct CompareParams {
     a: String,
@@ -529,77 +507,18 @@ async fn compare(State(st): State<AppState>, Query(p): Query<CompareParams>) -> 
     let (rb, lb) = ready(&st, &p.b).await?;
     let (aa, ab) =
         (la.analysis(&effective_slo(&st, &ra).await?), lb.analysis(&effective_slo(&st, &rb).await?));
-    let (oa, ob) = (&aa.overall, &ab.overall);
-    let overall: Vec<Value> = vec![
-        metric("p50", "p50", "ms", Kind::Latency, oa.p50, ob.p50),
-        metric("p90", "p90", "ms", Kind::Latency, oa.p90, ob.p90),
-        metric("p95", "p95", "ms", Kind::Latency, oa.p95, ob.p95),
-        metric("p99", "p99", "ms", Kind::Latency, oa.p99, ob.p99),
-        metric("mean", "Mean", "ms", Kind::Latency, oa.mean, ob.mean),
-        metric("error_rate", "Error rate", "%", Kind::ErrorRate, oa.error_rate_pct, ob.error_rate_pct),
-        metric("throughput", "Throughput", "req/s", Kind::Throughput, oa.throughput_rps, ob.throughput_rps),
-    ];
-    let mut labels: Vec<Value> = Vec::new();
-    let mut only_a: Vec<&str> = Vec::new();
-    for x in &aa.labels {
-        match ab.labels.iter().find(|y| y.label == x.label) {
-            Some(y) => {
-                let p99 = metric("p99", "p99", "ms", Kind::Latency, x.p99, y.p99);
-                let p90 = metric("p90", "p90", "ms", Kind::Latency, x.p90, y.p90);
-                let err = metric(
-                    "error_rate",
-                    "Error rate",
-                    "%",
-                    Kind::ErrorRate,
-                    x.error_rate * 100.0,
-                    y.error_rate * 100.0,
-                );
-                let status = [&p99, &p90, &err].iter().map(|m| m["status"].as_str().unwrap_or("same")).fold(
-                    "same",
-                    |acc, s| match (acc, s) {
-                        ("regressed", _) | (_, "regressed") => "regressed",
-                        ("improved", _) | (_, "improved") => "improved",
-                        _ => "same",
-                    },
-                );
-                labels.push(json!({"label": x.label, "count_a": x.count, "count_b": y.count, "p90": p90, "p99": p99, "error_rate": err, "status": status}));
-            }
-            None => only_a.push(&x.label),
-        }
-    }
-    let only_b: Vec<&str> = ab
-        .labels
-        .iter()
-        .filter(|y| !aa.labels.iter().any(|x| x.label == y.label))
-        .map(|y| y.label.as_str())
-        .collect();
-    let rank = |v: &Value| match v["status"].as_str() {
-        Some("regressed") => 0,
-        Some("improved") => 2,
-        _ => 1,
-    };
-    labels.sort_by(|x, y| {
-        rank(x).cmp(&rank(y)).then_with(|| {
-            let d = |v: &Value| v["p99"]["delta_pct"].as_f64().unwrap_or(0.0);
-            d(y).partial_cmp(&d(x)).unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-    let regressions = overall.iter().filter(|m| m["status"] == "regressed").count();
-    let improvements = overall.iter().filter(|m| m["status"] == "improved").count();
-    Ok(Json(json!({
-        "a": {"report": report_json(&ra), "verdict": aa.verdict, "slo_pass": aa.slo_pass},
-        "b": {"report": report_json(&rb), "verdict": ab.verdict, "slo_pass": ab.slo_pass},
-        "overall": overall,
-        "labels": labels,
-        "only_a": only_a,
-        "only_b": only_b,
-        "summary": {
-            "regressions": regressions,
-            "improvements": improvements,
-            "label_regressions": labels.iter().filter(|l| l["status"] == "regressed").count(),
-            "label_improvements": labels.iter().filter(|l| l["status"] == "improved").count(),
-        },
-    })))
+    let mut v = comparison_json(&compare::compare(&aa, &ab))?;
+    v["a"] = json!({"report": report_json(&ra), "verdict": aa.verdict, "slo_pass": aa.slo_pass});
+    v["b"] = json!({"report": report_json(&rb), "verdict": ab.verdict, "slo_pass": ab.slo_pass});
+    Ok(Json(v))
+}
+
+pub fn comparison_json(c: &compare::Comparison) -> AppResult<Value> {
+    serde_json::to_value(c).map_err(|e| AppError::Internal(format!("serialising a run comparison: {e}")))
+}
+
+async fn baseline(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Value>> {
+    Ok(Json(baseline::baseline_json(&st, &id).await?))
 }
 
 // ---- jobs ----------------------------------------------------------------
@@ -787,19 +706,6 @@ async fn generate_ai_inner(st: &AppState, id: &str) -> Result<String, (axum::htt
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn judge_applies_noise_floors_and_directions() {
-        assert_eq!(judge(Kind::Latency, 100.0, 125.0), "regressed");
-        assert_eq!(judge(Kind::Latency, 100.0, 105.0), "same", "under 10%");
-        assert_eq!(judge(Kind::Latency, 2.0, 4.0), "same", "under the 5 ms floor");
-        assert_eq!(judge(Kind::Latency, 100.0, 70.0), "improved");
-        assert_eq!(judge(Kind::ErrorRate, 0.1, 0.8), "regressed");
-        assert_eq!(judge(Kind::ErrorRate, 2.0, 0.5), "improved");
-        assert_eq!(judge(Kind::Throughput, 100.0, 80.0), "regressed");
-        assert_eq!(judge(Kind::Throughput, 100.0, 130.0), "improved");
-        assert_eq!(judge(Kind::Latency, 0.0, 50.0), "same", "no baseline to compare against");
-    }
 
     #[test]
     fn overlay_validates_and_merges() {

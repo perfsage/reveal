@@ -4,6 +4,7 @@ pub mod ai;
 pub mod api;
 pub mod app;
 pub mod auth;
+pub mod baseline;
 pub mod cache;
 pub mod config;
 pub mod crypto;

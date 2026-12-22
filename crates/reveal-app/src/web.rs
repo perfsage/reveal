@@ -276,6 +276,13 @@ struct CompareParams {
     b: Option<String>,
 }
 
+/// The baseline card of a report page (HTMX).
+async fn baseline_panel(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Html<String>> {
+    let mut ctx = crate::baseline::baseline_json(&st, &id).await?;
+    ctx["report_id"] = json!(id);
+    page("partials/baseline.html", ctx)
+}
+
 async fn compare_page(State(st): State<AppState>, Query(p): Query<CompareParams>) -> AppResult<Html<String>> {
     let (lq, _, _) = api::list_query(&ListParams {
         status: Some("ready".into()),
@@ -284,14 +291,24 @@ async fn compare_page(State(st): State<AppState>, Query(p): Query<CompareParams>
         ..ListParams::default()
     })?;
     let (rows, _) = st.db.list_reports(&lq).await?;
+    let b = p.b.unwrap_or_default();
+    let mut a = p.a.unwrap_or_default();
+    // With only a candidate, the baseline is preselected as A.
+    if a.is_empty() && !b.is_empty() {
+        if let Some(r) = st.db.report(&b).await?.filter(|r| r.status == "READY") {
+            if let Ok((base, _)) = crate::baseline::find(&st, &r).await? {
+                a = base.id;
+            }
+        }
+    }
     page(
         "compare.html",
         json!({
             "active": "compare",
             "can_logout": st.settings.admin_password.is_some(),
             "reports": rows.iter().map(api::report_json).collect::<Vec<_>>(),
-            "a": p.a.unwrap_or_default(),
-            "b": p.b.unwrap_or_default(),
+            "a": a,
+            "b": b,
         }),
     )
 }
@@ -361,6 +378,7 @@ pub fn router() -> Router<AppState> {
         .route("/", get(dashboard))
         .route("/reports", get(reports_page))
         .route("/reports/{id}", get(report_page))
+        .route("/reports/{id}/baseline", get(baseline_panel))
         .route("/compare", get(compare_page))
         .route("/settings", get(settings_page))
         .route("/static/{*path}", get(static_file))

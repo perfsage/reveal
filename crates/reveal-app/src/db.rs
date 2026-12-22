@@ -101,6 +101,8 @@ pub struct ReportRow {
     pub run_context_json: Option<String>,
     /// JSON object: field name → source.
     pub field_sources: Option<String>,
+    /// The CI gate verdict sent with the upload: a JSON object with a boolean `passed`.
+    pub gate_json: Option<String>,
 }
 
 impl ReportRow {
@@ -240,7 +242,7 @@ pub struct Db {
 const REPORT_COLS: &str = "id, name, source_filename, status, created_at, size_bytes, row_count, parsed_row_count, \
     error_row_count, duration_seconds, jmeter_version_detected, slo_config_json, has_ai_insights, tenant_id, tool, format, \
     engine_version, project, scenario, run_id, release_version, git_sha, environment, testbed_fingerprint, ci_provider, \
-    ci_build_url, branch, tags, run_context_json, field_sources";
+    ci_build_url, branch, tags, run_context_json, field_sources, gate_json";
 
 const SCHEMA: [&str; 5] = [
     "CREATE TABLE IF NOT EXISTS report (
@@ -266,7 +268,7 @@ const SCHEMA: [&str; 5] = [
 ];
 
 /// Columns added since 1.x, all nullable.
-const ADDED_COLUMNS: [(&str, &str); 16] = [
+const ADDED_COLUMNS: [(&str, &str); 17] = [
     ("tool", "VARCHAR"),
     ("format", "VARCHAR"),
     ("engine_version", "VARCHAR"),
@@ -283,6 +285,7 @@ const ADDED_COLUMNS: [(&str, &str); 16] = [
     ("tags", "VARCHAR"),
     ("run_context_json", "VARCHAR"),
     ("field_sources", "VARCHAR"),
+    ("gate_json", "VARCHAR"),
 ];
 
 const INDEXES: [&str; 2] = [
@@ -538,6 +541,40 @@ impl Db {
             sqlx::query("DELETE FROM report WHERE id = ?").bind(id).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n > 0)
+    }
+
+    pub async fn set_gate(&self, id: &str, json: Option<&str>) -> AppResult<()> {
+        sqlx::query("UPDATE report SET gate_json = ? WHERE id = ?")
+            .bind(json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Ready reports of the same project, scenario and environment created before
+    /// `before` (a missing scenario or environment matches only a missing one), newest first.
+    pub async fn earlier_runs(
+        &self,
+        id: &str,
+        project: &str,
+        scenario: Option<&str>,
+        environment: Option<&str>,
+        before: &str,
+        limit: i64,
+    ) -> AppResult<Vec<ReportRow>> {
+        Ok(sqlx::query_as::<_, ReportRow>(&format!(
+            "SELECT {REPORT_COLS} FROM report WHERE status = 'READY' AND id <> ? AND project = ? \
+             AND scenario IS ? AND environment IS ? AND created_at < ? ORDER BY created_at DESC, id LIMIT ?"
+        ))
+        .bind(id)
+        .bind(project)
+        .bind(scenario)
+        .bind(environment)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Ids of all reports, newest first.

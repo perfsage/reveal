@@ -274,6 +274,11 @@ table.data-table { width: 100%; border-collapse: collapse; }
 @media (max-width: 800px) { .compare-form { grid-template-columns: 1fr; } }
 .delta { font-variant-numeric: tabular-nums; font-weight: 600; }
 .delta.regressed { color: var(--bad); } .delta.improved { color: var(--ok); } .delta.same { color: var(--muted); }
+.baseline-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; }
+.baseline-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.baseline-head .btn { margin-left: auto; }
+.baseline-deltas { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.5rem; }
+.baseline-none { margin: 0; }
 .cmp-summary { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
 
 /* toasts */

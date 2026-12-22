@@ -22,7 +22,7 @@
     <div class="report-head-actions">
       {% if ready %}
       <button type="button" class="btn btn-ghost btn-sm" id="copy-link">Copy link</button>
-      <a class="btn btn-outline btn-sm" href="/compare?a={{ report.id }}">Compare…</a>
+      <a class="btn btn-outline btn-sm" href="/compare?b={{ report.id }}">Compare…</a>
       <a class="btn btn-outline btn-sm" href="/api/exports/{{ report.id }}/html" download data-export>Export HTML</a>
       <a class="btn btn-primary btn-sm" href="/api/exports/{{ report.id }}/pdf" download data-export>Export PDF</a>
       {% endif %}
@@ -34,6 +34,7 @@
   {% with report_id = report.id, saved = run.saved, form = run.form, error = none, message = none %}{% include "partials/run_meta.html" %}{% endwith %}
 
 {% if ready %}
+  <div id="baseline" hx-get="/reports/{{ report.id }}/baseline" hx-trigger="load" hx-swap="outerHTML"></div>
   <script type="application/json" id="report-data">{{ report | tojson }}</script>
 
   <section id="verdict" class="verdict verdict-loading" aria-live="polite">
