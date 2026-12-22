@@ -12,6 +12,7 @@ data/*
 *.rvl
 *.jtl
 !crates/reveal-engine/tests/fixtures/*.jtl
+!crates/reveal-engine/tests/fixtures/*.rvl
 
 # Editors / OS
 .idea/
