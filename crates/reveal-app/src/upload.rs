@@ -5,6 +5,7 @@
 
 use crate::error::{AppError, AppResult};
 use crate::jobs::{spawn_ingest, IngestSpec, Snapshot, UploadTx};
+use crate::metadata::MetadataInput;
 use crate::state::AppState;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,7 +15,10 @@ use axum::{Form, Json, Router};
 use bytes::Bytes;
 use reveal_engine::model::FormatKind;
 use reveal_engine::parse::mapped::GenericMapping;
+use reveal_engine::run::{RunMetadata, TEXT_FIELDS};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,6 +66,12 @@ struct Options {
     name: Option<String>,
     forced: Option<FormatKind>,
     mapping: Option<GenericMapping>,
+}
+
+/// Removes a report whose upload was rejected after it had been created.
+async fn discard(st: &AppState, started: &Started) -> AppResult<()> {
+    abort(st, started).await;
+    crate::api::remove_report(st, &started.report_id).await
 }
 
 fn parse_format(v: &str) -> AppResult<Option<FormatKind>> {
@@ -125,9 +135,14 @@ async fn begin(
     filename: &str,
     size_hint: u64,
     total: Option<u64>,
+    meta: &RunMetadata,
 ) -> AppResult<(Started, UploadTx)> {
     let name = opts.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| filename.to_string());
     let report = st.db.create_report(&name, filename, size_hint as i64).await?;
+    if let Err(e) = st.db.set_run_metadata(&report.id, meta).await {
+        st.db.delete_report(&report.id).await?;
+        return Err(e);
+    }
     let job = st.db.create_job(&report.id).await?;
     let tx = spawn_ingest(
         st,
@@ -153,6 +168,7 @@ async fn abort(st: &AppState, started: &Started) {
 async fn upload_file(
     State(st): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     mut mp: Multipart,
 ) -> AppResult<Response> {
     if let Some(len) =
@@ -163,6 +179,10 @@ async fn upload_file(
     let mut opts = Options { name: None, forced: None, mapping: None };
     let mut started: Option<Started> = None;
     let mut sent: u64 = 0;
+    let mut input = MetadataInput::new(query);
+    let mut late_metadata = false;
+    // Finished only after every part was read and accepted.
+    let mut upload: Option<UploadTx> = None;
 
     while let Some(mut field) =
         mp.next_field().await.map_err(|e| AppError::BadRequest(format!("reading multipart body: {e}")))?
@@ -182,7 +202,12 @@ async fn upload_file(
                 }
                 "format" => opts.forced = parse_format(&text)?,
                 "mapping" => opts.mapping = parse_mapping(&text)?,
-                _ => {}
+                other => {
+                    if MetadataInput::accepts(other) {
+                        input.field(other, text);
+                        late_metadata = started.is_some();
+                    }
+                }
             }
             continue;
         }
@@ -222,7 +247,7 @@ async fn upload_file(
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok());
-                let (s, t) = begin(&st, &opts, &filename, 0, content_len).await?;
+                let (s, t) = begin(&st, &opts, &filename, 0, content_len, &input.resolve()?).await?;
                 started = Some(s);
                 for p in pending.drain(..) {
                     if t.send(p).await.is_err() {
@@ -245,7 +270,7 @@ async fn upload_file(
                     "File does not appear to be a valid log/CSV/JSON/XML document".into(),
                 ));
             }
-            let (s, t) = begin(&st, &opts, &filename, sent, Some(sent)).await?;
+            let (s, t) = begin(&st, &opts, &filename, sent, Some(sent), &input.resolve()?).await?;
             started = Some(s);
             for p in pending.drain(..) {
                 if t.send(p).await.is_err() {
@@ -254,12 +279,24 @@ async fn upload_file(
             }
             tx = Some(t);
         }
-        if let Some(t) = tx {
-            t.finish();
-        }
+        upload = tx;
     }
 
     let started = started.ok_or_else(|| AppError::BadRequest("Multipart body has no 'file' part".into()))?;
+    if late_metadata {
+        let applied = match input.resolve() {
+            Ok(meta) => st.db.set_run_metadata(&started.report_id, &meta).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = applied {
+            drop(upload);
+            discard(&st, &started).await?;
+            return Err(e);
+        }
+    }
+    if let Some(t) = upload {
+        t.finish();
+    }
     st.db.set_report_size(&started.report_id, sent as i64).await?;
     fail_if_ingest_failed(&st, &started.job_id, SETTLE).await?;
     started.accepted(&headers)
@@ -269,12 +306,15 @@ async fn upload_file(
 struct PasteForm {
     content: String,
     name: Option<String>,
+    #[serde(flatten)]
+    rest: HashMap<String, String>,
 }
 
 /// `POST /api/uploads/paste` — pasted text.
 async fn paste(
     State(st): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Form(form): Form<PasteForm>,
 ) -> AppResult<Response> {
     if form.content.chars().count() < MIN_PASTE_CHARS {
@@ -289,7 +329,11 @@ async fn paste(
     }
     let opts = Options { name: form.name, forced: None, mapping: None };
     let len = form.content.len() as u64;
-    let (started, tx) = begin(&st, &opts, "paste.log", len, Some(len)).await?;
+    let mut input = MetadataInput::new(query);
+    for (k, v) in form.rest {
+        input.field(&k, v);
+    }
+    let (started, tx) = begin(&st, &opts, "paste.log", len, Some(len), &input.resolve()?).await?;
     // A failed send means the ingest already stopped; its error is reported below.
     if tx.send(Bytes::from(form.content)).await.is_ok() {
         tx.finish();
@@ -349,6 +393,32 @@ struct NewSession {
     name: Option<String>,
     format: Option<String>,
     mapping: Option<GenericMapping>,
+    tags: Option<Value>,
+    run_context: Option<Box<RawValue>>,
+}
+
+/// Metadata of a session body: text fields are strings, `tags` an object (or its JSON
+/// text) and `run_context` a document (or its JSON text), kept as written.
+fn session_metadata(query: HashMap<String, String>, body: &NewSession, raw: &str) -> AppResult<RunMetadata> {
+    let invalid = |e: String| AppError::Unprocessable(format!("invalid metadata: {e}"));
+    let all: serde_json::Map<String, Value> =
+        serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+    let mut input = MetadataInput::new(query);
+    for field in TEXT_FIELDS {
+        match all.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => input.field(field, s.clone()),
+            Some(other) => return Err(invalid(format!("field {field} must be a string, got {other}"))),
+        }
+    }
+    if let Some(tags) = &body.tags {
+        input.field("tags", tags.as_str().map_or_else(|| tags.to_string(), str::to_string));
+    }
+    if let Some(doc) = &body.run_context {
+        let text = serde_json::from_str::<String>(doc.get()).unwrap_or_else(|_| doc.get().to_string());
+        input.field("run_context", text);
+    }
+    input.resolve()
 }
 
 #[derive(Serialize)]
@@ -374,7 +444,14 @@ fn info(id: &str, s: &Session) -> SessionInfo {
     }
 }
 
-async fn session_create(State(st): State<AppState>, Json(body): Json<NewSession>) -> AppResult<Response> {
+async fn session_create(
+    State(st): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    Json(raw): Json<Box<RawValue>>,
+) -> AppResult<Response> {
+    let body: NewSession = serde_json::from_str(raw.get())
+        .map_err(|e| AppError::Unprocessable(format!("invalid upload session request: {e}")))?;
+    let meta = session_metadata(query, &body, raw.get())?;
     if body.filename.trim().is_empty() {
         return Err(AppError::BadRequest("filename must not be empty".into()));
     }
@@ -390,7 +467,7 @@ async fn session_create(State(st): State<AppState>, Json(body): Json<NewSession>
         },
         mapping: body.mapping,
     };
-    let (started, tx) = begin(&st, &opts, &body.filename, body.size, Some(body.size)).await?;
+    let (started, tx) = begin(&st, &opts, &body.filename, body.size, Some(body.size), &meta).await?;
     let id = uuid::Uuid::new_v4().to_string();
     let session = Session {
         report_id: started.report_id,

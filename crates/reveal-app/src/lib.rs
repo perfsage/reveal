@@ -11,6 +11,7 @@ pub mod error;
 pub mod export;
 pub mod files;
 pub mod jobs;
+pub mod metadata;
 pub mod migrate;
 pub mod state;
 pub mod upload;

@@ -6,6 +6,7 @@ use crate::crypto::encrypt_key;
 use crate::db::{iso_opt, JobRow, ListQuery, ReportRow, ReportStatus, SortKey};
 use crate::error::{AppError, AppResult};
 use crate::jobs::Snapshot;
+use crate::metadata;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -29,6 +30,7 @@ pub fn router() -> Router<AppState> {
         .route("/reports", get(list_reports))
         .route("/reports/flush", post(flush))
         .route("/reports/{id}", get(get_report).patch(patch_report).delete(delete_report))
+        .route("/reports/{id}/metadata", get(metadata::get_metadata).patch(metadata::patch_metadata))
         .route("/reports/{id}/analysis", get(analysis))
         .route("/reports/{id}/labels", get(labels))
         .route("/reports/{id}/rejected", get(rejected))
@@ -125,6 +127,16 @@ pub async fn ready(st: &AppState, id: &str) -> AppResult<(ReportRow, Arc<Loaded>
     Ok((r, loaded))
 }
 
+fn tags_json(r: &ReportRow) -> Value {
+    match r.run_metadata() {
+        Ok(m) => json!(m.tags),
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable run metadata; listing the report without tags");
+            json!({})
+        }
+    }
+}
+
 pub fn report_json(r: &ReportRow) -> Value {
     let format_display = r
         .format
@@ -148,12 +160,23 @@ pub fn report_json(r: &ReportRow) -> Value {
         "engine_version": r.engine_version,
         "has_ai_insights": r.has_ai_insights,
         "has_slo_override": r.slo_config_json.is_some(),
+        "project": r.project,
+        "scenario": r.scenario,
+        "run_id": r.run_id,
+        "release_version": r.release_version,
+        "git_sha": r.git_sha,
+        "environment": r.environment,
+        "testbed_fingerprint": r.testbed_fingerprint,
+        "ci_provider": r.ci_provider,
+        "ci_build_url": r.ci_build_url,
+        "branch": r.branch,
+        "tags": tags_json(r),
     })
 }
 
 // ---- reports -------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct ListParams {
     pub q: Option<String>,
     pub status: Option<String>,
@@ -161,6 +184,13 @@ pub struct ListParams {
     pub order: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
+    pub project: Option<String>,
+    pub scenario: Option<String>,
+    pub environment: Option<String>,
+}
+
+fn exact(v: &Option<String>) -> Option<String> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 pub fn list_query(p: &ListParams) -> AppResult<(ListQuery, i64, i64)> {
@@ -189,9 +219,9 @@ pub fn list_query(p: &ListParams) -> AppResult<(ListQuery, i64, i64)> {
         ListQuery {
             search,
             status,
-            project: None,
-            scenario: None,
-            environment: None,
+            project: exact(&p.project),
+            scenario: exact(&p.scenario),
+            environment: exact(&p.environment),
             sort,
             descending,
             offset: (page - 1) * per_page,
@@ -267,7 +297,7 @@ async fn patch_report(
     get_report(State(st), Path(id)).await
 }
 
-async fn remove_report(st: &AppState, id: &str) -> AppResult<()> {
+pub(crate) async fn remove_report(st: &AppState, id: &str) -> AppResult<()> {
     if let Some(j) = st.db.job_for_report(id).await? {
         st.jobs.cancel(&j.id);
     }

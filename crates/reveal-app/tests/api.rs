@@ -87,21 +87,42 @@ impl Harness {
         self.send(req).await
     }
     async fn upload(&self, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        self.upload_to("/api/uploads/upload", filename, content, fields).await
+    }
+    async fn upload_to(&self, uri: &str, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        self.multipart(uri, filename, content, fields, &[]).await
+    }
+    /// Like `upload`, with the text fields after the file part.
+    async fn upload_to_trailing(&self, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        self.multipart("/api/uploads/upload", filename, content, &[], fields).await
+    }
+    async fn multipart(
+        &self,
+        uri: &str,
+        filename: &str,
+        content: &[u8],
+        before: &[(&str, &str)],
+        after: &[(&str, &str)],
+    ) -> Resp {
         let boundary = "XBOUNDARYX";
+        let part = |k: &str, v: &str| {
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+        };
         let mut body: Vec<u8> = Vec::new();
-        for (k, v) in fields {
-            body.extend_from_slice(
-                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
-                    .as_bytes(),
-            );
+        for (k, v) in before {
+            body.extend_from_slice(part(k, v).as_bytes());
         }
         body.extend_from_slice(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
                 .as_bytes(),
         );
         body.extend_from_slice(content);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let req = Request::post("/api/uploads/upload")
+        body.extend_from_slice(b"\r\n");
+        for (k, v) in after {
+            body.extend_from_slice(part(k, v).as_bytes());
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let req = Request::post(uri)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
             .body(Body::from(body))
             .unwrap();
@@ -580,4 +601,173 @@ async fn pdf_export_renders_with_a_real_browser_when_one_is_installed() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.body.starts_with(b"%PDF-"), "not a PDF: {:?}", &r.body[..r.body.len().min(16)]);
     assert!(r.body.len() > 20_000, "suspiciously small PDF: {} bytes", r.body.len());
+}
+
+const CONTEXT: &str = r#"{"schema":"perfsage.run-context/1.0","run_id":"ctx-1","project":"checkout","scenario":"from-context",  "release":{"version":"1.4.3","source":"probe"},"environment":{"name":"lab"},"x_unknown":[1]}"#;
+
+#[tokio::test]
+async fn upload_accepts_metadata_fields_query_parameters_and_run_context() {
+    let h = harness().await;
+    let up = h
+        .upload_to(
+            "/api/uploads/upload?environment=perf-2&branch=from-query",
+            "run.jtl",
+            &jtl(800),
+            &[
+                ("run_context", CONTEXT),
+                ("scenario", "peak"),
+                ("tags", r#"{"nightly":"yes"}"#),
+                ("git_sha", ""),
+            ],
+        )
+        .await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+    let id = up.json()["report_id"].as_str().unwrap().to_string();
+    h.finish(up.json()["job_id"].as_str().unwrap()).await;
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!(m["project"], "checkout");
+    assert_eq!(m["scenario"], "peak", "explicit fields beat the run context");
+    assert_eq!(m["environment"], "perf-2", "query parameters beat the run context");
+    assert_eq!(m["branch"], "from-query");
+    assert_eq!(m["release_version"], "1.4.3");
+    assert_eq!(m["run_id"], "ctx-1");
+    assert_eq!(m["git_sha"], Value::Null);
+    assert_eq!(m["tags"], json!({"nightly": "yes"}));
+    assert_eq!(m["run_context_json"], CONTEXT, "stored verbatim");
+    assert_eq!(m["field_sources"]["scenario"], "flag");
+    assert_eq!(m["field_sources"]["project"], "run_context");
+    let rep = h.get(&format!("/api/reports/{id}")).await.json();
+    assert_eq!((rep["project"].as_str(), rep["release_version"].as_str()), (Some("checkout"), Some("1.4.3")));
+}
+
+#[tokio::test]
+async fn metadata_after_the_file_part_is_applied_and_validated() {
+    let h = harness().await;
+    let up = h.upload_to_trailing("run.jtl", &jtl(500), &[("project", "late")]).await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+    let id = up.json()["report_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/api/reports/{id}/metadata")).await.json()["project"], "late");
+
+    let bad = h.upload_to_trailing("run.jtl", &jtl(500), &[("tags", "[1]")]).await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
+    assert_eq!(h.get("/api/reports").await.json()["total"], 1, "the rejected upload leaves no report");
+}
+
+#[tokio::test]
+async fn invalid_metadata_is_422_and_duplicate_run_ids_are_409() {
+    let h = harness().await;
+    let long = "x".repeat(300);
+    for fields in [
+        [("project", long.as_str())],
+        [("tags", r#"{"a":1}"#)],
+        [("run_context", "[]")],
+        [("ci_build_url", "javascript:x")],
+    ] {
+        let r = h.upload("run.jtl", &jtl(300), &fields).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{fields:?}: {}", r.text());
+        assert!(r.json()["detail"].as_str().unwrap().starts_with("invalid "), "{}", r.text());
+    }
+    assert_eq!(h.get("/api/reports").await.json()["total"], 0);
+
+    let first = h.upload("run.jtl", &jtl(300), &[("run_id", "same")]).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.text());
+    let second = h.upload("run.jtl", &jtl(300), &[("run_id", "same")]).await;
+    assert_eq!(second.status, StatusCode::CONFLICT, "{}", second.text());
+    assert!(second.text().contains("same"));
+    assert_eq!(h.get("/api/reports").await.json()["total"], 1);
+
+    let junk = h.upload("junk.csv", b"foo,bar,baz\n1,2,3\n", &[("run_id", "retry")]).await;
+    assert_eq!(junk.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", junk.text());
+    let retry = h.upload("run.jtl", &jtl(300), &[("run_id", "retry")]).await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "a failed report releases its run_id: {}", retry.text());
+}
+
+#[tokio::test]
+async fn paste_and_chunked_sessions_accept_metadata() {
+    let h = harness().await;
+    let csv = String::from_utf8(jtl(300)).unwrap();
+    let enc: String = csv.bytes().map(|b| format!("%{b:02X}")).collect();
+    let r = h.form("/api/uploads/paste?environment=lab", &format!("content={enc}&project=pasted")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["report_id"].as_str().unwrap().to_string();
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!((m["project"].as_str(), m["environment"].as_str()), (Some("pasted"), Some("lab")));
+
+    let s = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions?branch=main",
+            json!({"filename": "w.jtl", "size": 10, "scenario": "soak", "tags": {"a": "b"},
+                   "run_context": {"project": "chunked"}}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.text());
+    let id = s.json()["report_id"].as_str().unwrap().to_string();
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!((m["project"].as_str(), m["scenario"].as_str()), (Some("chunked"), Some("soak")));
+    assert_eq!((m["branch"].as_str(), &m["tags"]), (Some("main"), &json!({"a": "b"})));
+    let bad = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "w.jtl", "size": 10, "tags": [1]}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
+}
+
+#[tokio::test]
+async fn metadata_patch_is_partial_and_marked_manual() {
+    let h = harness().await;
+    let up = h.upload("run.jtl", &jtl(400), &[("project", "p"), ("release_version", "1")]).await.json();
+    let id = up["report_id"].as_str().unwrap().to_string();
+    h.finish(up["job_id"].as_str().unwrap()).await;
+    let uri = format!("/api/reports/{id}/metadata");
+
+    let r = h
+        .json_req(
+            Method::PATCH,
+            &uri,
+            json!({"release_version": "2", "environment": "lab", "tags": {"t": "1"}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let m = r.json();
+    assert_eq!((m["project"].as_str(), m["release_version"].as_str()), (Some("p"), Some("2")));
+    assert_eq!(m["field_sources"]["release_version"], "manual");
+    assert_eq!(m["field_sources"]["project"], "flag", "untouched fields keep their source");
+
+    let cleared = h.json_req(Method::PATCH, &uri, json!({"project": null, "tags": null})).await.json();
+    assert_eq!(cleared["project"], Value::Null);
+    assert_eq!(cleared["tags"], json!({}));
+    assert_eq!(cleared["release_version"], "2");
+
+    for bad in [json!({"colour": "red"}), json!({"project": 5}), json!({"tags": {"a": 1}}), json!([1])] {
+        let r = h.json_req(Method::PATCH, &uri, bad.clone()).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", r.text());
+    }
+    assert_eq!(
+        h.json_req(Method::PATCH, "/api/reports/nope/metadata", json!({})).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(h.get("/api/reports/nope/metadata").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn report_list_filters_by_project_scenario_and_environment() {
+    let h = harness().await;
+    for (p, s, e) in [("a", "s1", "lab"), ("a", "s2", "prod"), ("b", "s1", "lab")] {
+        let r = h.upload("run.jtl", &jtl(300), &[("project", p), ("scenario", s), ("environment", e)]).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    }
+    for (query, total) in [
+        ("project=a", 2),
+        ("project=a&scenario=s1", 1),
+        ("environment=lab", 2),
+        ("project=b&environment=prod", 0),
+        ("project=", 3),
+    ] {
+        let v = h.get(&format!("/api/reports?{query}")).await.json();
+        assert_eq!(v["total"], total, "{query}");
+    }
 }

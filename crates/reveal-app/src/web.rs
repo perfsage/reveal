@@ -146,7 +146,7 @@ async fn dashboard(State(st): State<AppState>) -> AppResult<Html<String>> {
     let counts = st.db.count_by_status().await?;
     let n = |s: &str| counts.iter().find(|(k, _)| k == s).map_or(0, |(_, v)| *v);
     let total: i64 = counts.iter().map(|(_, v)| *v).sum();
-    let q = ListParams { q: None, status: None, sort: None, order: None, page: Some(1), per_page: Some(5) };
+    let q = ListParams { page: Some(1), per_page: Some(5), ..ListParams::default() };
     let (lq, _, _) = api::list_query(&q)?;
     let (recent, _) = st.db.list_reports(&lq).await?;
     page(
@@ -225,12 +225,10 @@ struct CompareParams {
 
 async fn compare_page(State(st): State<AppState>, Query(p): Query<CompareParams>) -> AppResult<Html<String>> {
     let (lq, _, _) = api::list_query(&ListParams {
-        q: None,
         status: Some("ready".into()),
-        sort: None,
-        order: None,
         page: Some(1),
         per_page: Some(200),
+        ..ListParams::default()
     })?;
     let (rows, _) = st.db.list_reports(&lq).await?;
     page(
