@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.live.run-finished/0",
+  "title": "Reveal live run finished response 0",
+  "description": "200 response to POST /api/live/runs/{id}/finish. Repeatable: every call returns the same report_id. Unknown properties are allowed.",
+  "type": "object",
+  "required": ["report_id"],
+  "properties": {
+    "report_id": { "description": "Id of the finalised report.", "type": "string", "minLength": 1 }
+  }
+}

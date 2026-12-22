@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.loadtest.ended/0",
+  "title": "SignalPilot load-test ended response 0",
+  "description": "202 response to POST /api/loadtest/runs/{run_id}/end: the window analysis has been accepted. Unknown properties are allowed.",
+  "type": "object",
+  "required": ["run_id", "analysis_id"],
+  "properties": {
+    "run_id": { "type": "string", "minLength": 1 },
+    "analysis_id": {
+      "description": "Id of the window analysis; poll GET /api/loadtest/runs/{run_id} until its state is done or failed.",
+      "type": "string",
+      "minLength": 1
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.loadtest.started/0",
+  "title": "SignalPilot load-test started response 0",
+  "description": "201 response to POST /api/loadtest/runs. Unknown properties are allowed.",
+  "type": "object",
+  "required": ["run_id"],
+  "properties": {
+    "run_id": { "description": "The run_id of the request's Run Context.", "type": "string", "minLength": 1 }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "perfsage.live.frame-ack/0",
+  "title": "Reveal live frame acknowledgement 0",
+  "description": "200 response to POST /api/live/runs/{id}/frames?seq=N. A repeated seq is acknowledged and ignored. Every property is always present. Unknown properties are allowed.",
+  "type": "object",
+  "required": ["ack", "abort", "reason"],
+  "properties": {
+    "ack": { "description": "The seq being acknowledged.", "type": "integer", "minimum": 0 },
+    "abort": { "description": "true asks the producer to stop the test; it may ignore the request.", "type": "boolean" },
+    "reason": { "description": "Why the server asks to abort, or null.", "type": ["string", "null"] }
+  }
+}
