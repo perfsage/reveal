@@ -59,10 +59,11 @@ done
 
 expected="$(awk '{print $1; exit}' "$archive.sha256" | tr 'A-F' 'a-f')"
 [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || fail "$base/$name.$ext.sha256 does not hold a sha256 (read \"$expected\")"
+# From stdin: GNU sha256sum marks a line with "\" when the path has a backslash (D:\a\_temp).
 if command -v sha256sum >/dev/null; then
-  actual="$(sha256sum "$archive" | awk '{print $1}')"
+  actual="$(sha256sum <"$archive" | awk '{print $1}')"
 else
-  actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  actual="$(shasum -a 256 <"$archive" | awk '{print $1}')"
 fi
 [ "$actual" = "$expected" ] ||
   fail "checksum mismatch for $base/$name.$ext: expected $expected (from $name.$ext.sha256), got $actual; refusing to run it"

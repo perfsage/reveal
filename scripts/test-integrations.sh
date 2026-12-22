@@ -144,4 +144,16 @@ grep -qx "PUT /api/v4/projects/42/merge_requests/2/notes/11 token=glpat-test" "$
   { show "$WORK/gl/requests.log"; fail "the GitLab script used a fork's merge request or someone else's note"; }
 
 [ ! -s "$WORK/reveal-env" ] || { show "$WORK/reveal-env"; fail "reveal could read CI credentials"; }
-echo "test-integrations: OK (own comment and note only, project's merge request, escaped annotations, no CI credentials for reveal)"
+
+# install.sh in a temporary directory whose path has a backslash, like D:\a\_temp on Windows
+# runners: GNU sha256sum then marks its output line with a leading "\".
+version="$("$BIN" --version)"
+version="${version#reveal }"
+mkdir -p "$WORK/target/release" "$WORK/temp\\dir"
+cp "$BIN" "$WORK/target/release/reveal"
+(cd "$ROOT" && CARGO_TARGET_DIR="$WORK/target" scripts/package.sh "$version" "" "$WORK/site" >/dev/null)
+RUNNER_TEMP="$WORK/temp\\dir" GITHUB_OUTPUT="$WORK/install.out" GITHUB_PATH="$WORK/install.path" \
+  REVEAL_VERSION="$version" REVEAL_DOWNLOAD_URL="file://$WORK/site" bash "$ROOT/integrations/github/install.sh" \
+  >"$WORK/install.log" 2>&1 || { show "$WORK/install.log"; fail "install.sh failed in a directory with a backslash"; }
+grep -qx "version=$version" "$WORK/install.out" || { show "$WORK/install.out"; fail "install.sh did not report the version"; }
+echo "test-integrations: OK (own comment and note only, project's merge request, escaped annotations, no CI credentials for reveal, install with a backslash in the path)"

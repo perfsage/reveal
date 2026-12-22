@@ -65,9 +65,9 @@
       done
       expected="$(awk '{print $1; exit}' "$work/$name.tar.gz.sha256")"
       if command -v sha256sum >/dev/null; then
-        actual="$(sha256sum "$work/$name.tar.gz" | awk '{print $1}')"
+        actual="$(sha256sum <"$work/$name.tar.gz" | awk '{print $1}')"
       else
-        actual="$(shasum -a 256 "$work/$name.tar.gz" | awk '{print $1}')"
+        actual="$(shasum -a 256 <"$work/$name.tar.gz" | awk '{print $1}')"
       fi
       if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
         echo "PerfSage Reveal: checksum mismatch for $base/$name.tar.gz: expected ${expected:-nothing}, got $actual; refusing to run it" >&2
