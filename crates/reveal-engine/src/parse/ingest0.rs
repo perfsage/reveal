@@ -209,9 +209,12 @@ pub fn parse_block<S: RowSink>(block: &[u8], sink: &mut S) {
 mod tests {
     use super::*;
 
+    /// `t`, `e`, `b`, `lat`, `u` of an accepted record.
+    type Seen = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+
     #[derive(Default)]
     struct Collect {
-        samples: Vec<(i64, i64, Option<i64>, Option<i64>, Option<i64>)>,
+        samples: Vec<Seen>,
         rejects: Vec<String>,
         notes: Vec<String>,
     }
