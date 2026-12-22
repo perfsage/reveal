@@ -29,7 +29,7 @@ dependencies = ["locust>=2.20"]
 
 [project.optional-dependencies]
 zstd = ["zstandard>=0.22"]
-test = ["pytest>=8", "jsonschema>=4.18", "mypy>=1.10", "ruff>=0.5"]
+test = ["pytest>=8", "jsonschema[format-nongpl]>=4.18", "mypy>=1.10", "ruff>=0.5"]
 
 [project.scripts]
 reveal-locust = "reveal_locust.cli:main"
@@ -43,7 +43,7 @@ Changelog = "https://github.com/perfsage/reveal/blob/main/integrations/locust/CH
 packages = ["src/reveal_locust"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/reveal_locust", "tests", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+include = ["/src/reveal_locust", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE", "/pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

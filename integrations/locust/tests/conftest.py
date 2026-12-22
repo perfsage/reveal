@@ -8,11 +8,10 @@ import pytest
 
 import reveal_locust
 
-PACKAGE_DIR = Path(__file__).parent.parent / "src" / "reveal_locust"
-
 
 @pytest.fixture(autouse=True, scope="session")
 def _package_is_not_shadowed() -> Iterator[None]:
-    # integrations/locust/reveal_locust.py (the legacy single file) must not shadow the package.
-    assert Path(reveal_locust.__file__).resolve().parent == PACKAGE_DIR.resolve(), reveal_locust.__file__
+    # integrations/locust/reveal_locust.py (the legacy single file) must not shadow the package,
+    # which may be the editable src/ tree or an installed wheel.
+    assert Path(reveal_locust.__file__).name == "__init__.py", reveal_locust.__file__
     yield

@@ -17,7 +17,13 @@ SCHEMAS = FIXTURES / "spec" / "schemas"
 def schema_validator(contract: str) -> Draft202012Validator:
     """Validator for a vendored spec schema, e.g. ``ingest/0`` or ``run-context/1.0``."""
     schema = json.loads((SCHEMAS / f"{contract}.schema.json").read_text(encoding="utf-8"))
-    return Draft202012Validator(schema, format_checker=FormatChecker())
+    checker = FormatChecker()
+    if "date-time" not in checker.checkers:
+        raise RuntimeError(
+            f"jsonschema cannot check date-time formats ({contract}): install jsonschema[format-nongpl], "
+            "which the test extra declares"
+        )
+    return Draft202012Validator(schema, format_checker=checker)
 
 
 def schema_errors(contract: str, doc: Any) -> list[str]:
