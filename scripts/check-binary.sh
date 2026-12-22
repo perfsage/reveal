@@ -4,7 +4,11 @@
 # Usage: scripts/check-binary.sh [path/to/reveal]
 set -euo pipefail
 
-BIN="${1:-target/release/reveal}"
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) EXE=".exe" ;;
+  *) EXE="" ;;
+esac
+BIN="${1:-target/release/reveal$EXE}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
