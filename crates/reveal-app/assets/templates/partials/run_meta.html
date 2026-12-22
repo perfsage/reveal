@@ -1,9 +1,9 @@
 <div id="run-meta" class="run-meta">
   <div class="meta-row">
-    {% if form.project %}<span class="chip">Project: {{ form.project }}</span>{% endif %}
-    {% if form.scenario %}<span class="chip">Scenario: {{ form.scenario }}</span>{% endif %}
-    {% if form.release_version %}<span class="chip">Release: {{ form.release_version }}</span>{% endif %}
-    {% if form.environment %}<span class="chip">Env: {{ form.environment }}</span>{% endif %}
+    {% if saved.project %}<span class="chip">Project: {{ saved.project }}</span>{% endif %}
+    {% if saved.scenario %}<span class="chip">Scenario: {{ saved.scenario }}</span>{% endif %}
+    {% if saved.release_version %}<span class="chip">Release: {{ saved.release_version }}</span>{% endif %}
+    {% if saved.environment %}<span class="chip">Env: {{ saved.environment }}</span>{% endif %}
     {% if saved.git_sha %}<span class="chip mono" title="{{ saved.git_sha }}">{{ saved.git_sha[:12] }}</span>{% endif %}
     {% if saved.branch %}<span class="chip">Branch: {{ saved.branch }}</span>{% endif %}
     {% if saved.ci_build_url %}<a class="chip" href="{{ saved.ci_build_url }}" target="_blank" rel="noopener noreferrer">CI build{% if saved.ci_provider %} ({{ saved.ci_provider }}){% endif %}</a>{% endif %}

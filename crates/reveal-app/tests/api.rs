@@ -833,6 +833,12 @@ async fn pages_show_run_metadata_and_the_edit_form_patches_it() {
     assert_eq!(m["field_sources"]["tags"], "flag");
     assert_eq!(m["scenario"], Value::Null);
 
+    let rejected = h.send(hx("project=NOT-SAVED&release_version=9.9.9&tags=oops")).await.text();
+    let chips = rejected.split("<details").next().unwrap();
+    assert!(chips.contains("check&lt;out") && chips.contains("2.0.0"), "chips show saved values: {chips}");
+    assert!(!chips.contains("NOT-SAVED") && !chips.contains("9.9.9"), "{chips}");
+    assert!(rejected.contains("value=\"NOT-SAVED\""), "the form keeps what was typed");
+
     let bad = h.send(hx("tags=oops")).await;
     assert_eq!(bad.status, StatusCode::OK, "htmx needs a 200 to swap: {}", bad.text());
     assert!(bad.text().contains("invalid tags") && bad.text().contains("oops"), "{}", bad.text());
