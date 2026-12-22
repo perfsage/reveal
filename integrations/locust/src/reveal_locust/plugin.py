@@ -33,7 +33,7 @@ from locust.env import Environment
 from locust.event import Events
 from locust.runners import MasterRunner, Runner, WorkerRunner
 
-from .client import RevealClient, SignalPilotClient
+from .client import ApiError, RevealClient, SignalPilotClient
 from .ingest import SUFFIXES, IngestRecord, IngestWriter, record_from_locust
 from .publisher import LivePublisher, PublisherOptions, PublishResult
 from .rollup import LabelSummary, Rollup
@@ -437,8 +437,13 @@ class RevealLocust:
                 self._send_run(str(client.id), run)
         if self.config.signalpilot_url:
             sp = SignalPilotClient(self.config.signalpilot_url, self.config.signalpilot_token)
-            run.signalpilot_run = sp.start(ctx)
-            logger.info("reveal-locust: SignalPilot is watching run %s in namespace %s", run_id, self.config.namespace)
+            try:
+                run.signalpilot_run = sp.start(ctx)
+            except ApiError as e:
+                self._fail(f"SignalPilot was not told that run {run_id} started: {e}")
+            else:
+                logger.info("reveal-locust: SignalPilot is watching run %s in namespace %s", run_id,
+                            self.config.namespace)  # fmt: skip
 
     def on_request(
         self,
@@ -511,8 +516,8 @@ class RevealLocust:
                 error = (f"Reveal live run {run.run_id} was not finished: {result.error}. Frames are kept in "
                          f"{result.spool_dir}; send them with: reveal-locust replay {result.spool_dir}")  # fmt: skip
             if result.stats.records_dropped:
-                logger.error("reveal-locust: %d records of run %s were dropped (buffer or spool full)",
-                             result.stats.records_dropped, run.run_id)  # fmt: skip
+                self._fail(f"{result.stats.records_dropped} records of run {run.run_id} were dropped (buffer or "
+                           "spool full)")  # fmt: skip
         if run.writer is not None:
             run.writer.close()
             logger.info("reveal-locust: wrote %d records to %s", run.writer.records, run.writer.path)
@@ -520,10 +525,20 @@ class RevealLocust:
             logger.info("%s", format_summary(summaries))
         if run.signalpilot_run is not None and self.config.signalpilot_url:
             sp = SignalPilotClient(self.config.signalpilot_url, self.config.signalpilot_token)
-            analysis = sp.end(run.signalpilot_run, datetime.now(timezone.utc))
-            logger.info("reveal-locust: SignalPilot analysis %s started for run %s", analysis, run.run_id)
+            try:
+                analysis = sp.end(run.signalpilot_run, datetime.now(timezone.utc))
+            except ApiError as e:
+                self._fail(f"SignalPilot was not told that run {run.run_id} ended: {e}")
+            else:
+                logger.info("reveal-locust: SignalPilot analysis %s started for run %s", analysis, run.run_id)
         if error is not None:
-            raise RuntimeError(error)
+            self._fail(error)
+
+    def _fail(self, message: str) -> None:
+        """Logs an integration failure and makes Locust exit with code 2 (unless an exit code is already set)."""
+        logger.error("reveal-locust: %s", message)
+        if self.environment.process_exit_code is None:
+            self.environment.process_exit_code = 2
 
     # -- abort -------------------------------------------------------------------------------
     def _on_publisher_abort(self, reason: str) -> None:
@@ -591,13 +606,13 @@ class RevealLocust:
             self._done_event.wait(wait_s)
         missing = sorted(expected - set(self._done))
         if missing:
-            logger.error("reveal-locust: no flush report from worker(s) %s within %.0f s; their frames may arrive "
-                         "after run %s is finished", ", ".join(missing), wait_s, run.run_id)  # fmt: skip
+            self._fail(f"no flush report from worker(s) {', '.join(missing)} within {wait_s:.0f} s; their frames may "
+                       f"arrive after run {run.run_id} is finished")  # fmt: skip
         merged: dict[str, LabelSummary] = {}
         for client_id, data in sorted(self._done.items()):
             if not data.get("drained", False):
-                logger.error("reveal-locust: worker %s did not deliver every frame of run %s: %s", client_id,
-                             run.run_id, data.get("error"))  # fmt: skip
+                self._fail(f"worker {client_id} did not deliver every frame of run {run.run_id}: {data.get('error')}; "
+                           f"they are kept in {data.get('spool_dir')} on that worker")  # fmt: skip
             for doc in data.get("summary", []):
                 s = LabelSummary.from_json(doc)
                 if s.label in merged:
@@ -637,7 +652,7 @@ class RevealLocust:
         for rec in pending:
             self._record(run, _with_generator(rec, producer))
         if dropped:
-            logger.error("reveal-locust: dropped %d records seen before the master sent run %s", dropped, run.run_id)
+            self._fail(f"dropped {dropped} records seen before the master sent run {run.run_id}")
         logger.info("reveal-locust: worker %s joined run %s", producer, run.run_id)
 
     def _on_live(self, environment: Environment, msg: Any, **_: Any) -> None:
