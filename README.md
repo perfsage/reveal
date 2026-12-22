@@ -271,7 +271,7 @@ A `run_context` document needs `schema` (`perfsage.run-context/1.x`), `run_id` a
 
 ### Baseline
 
-The baseline of a run is the most recent earlier run of the same project, scenario and environment that passed: its CI gate when it was uploaded with one (`reveal analyze --upload` sends it), else the server's SLO check. The report page shows it with the p95, p99, error-rate and throughput deltas and a **Compare with baseline** link; a run without a project, or with no earlier passing run, says why.
+The baseline of a run is the most recently uploaded earlier run (by upload time, `created_at`, not by when the test ran) of the same project, scenario and environment that passed: its CI gate when it was uploaded with one (`reveal analyze --upload` sends it), else the server's SLO check. The report page shows it with the p95, p99, error-rate and throughput deltas and a **Compare with baseline** link; a run without a project, or with no earlier passing run, says why.
 
 - `GET /api/reports/{id}/baseline`: `{criteria, baseline, reason, comparison}` (the comparison has the baseline as A).
 - Upload field `gate`: a JSON object with a boolean `passed` (and anything else you want to keep), shown under `gate` in `GET /api/reports/{id}`.
@@ -315,7 +315,7 @@ Exit status `2` means an objective was breached; `1` is an error (bad input, unr
 
 ### `perfsage.yaml`
 
-Put the project, scenarios, environments and SLOs next to your test (the PerfSage project file, version 0.1). `reveal analyze` reads `./perfsage.yaml` when it exists (`--config FILE`, `--no-config`):
+Put the project, scenarios, environments and SLOs next to your test (the PerfSage project file, version 0.1; contract `perfsage.perfsage-yaml/0.1` in [perfsage/spec](https://github.com/perfsage/spec)). `reveal analyze` reads `./perfsage.yaml` when it exists (`--config FILE`, `--no-config`):
 
 ```yaml
 version: 0.1
@@ -334,10 +334,10 @@ integrations:
   reveal: {url: https://reveal.example.com, token_env: REVEAL_TOKEN}
 ```
 
-- **SLOs** become the gate and the JUnit test cases, one per SLO. `metric` is `p50`, `p90`, `p95`, `p99` (with `percentile_method` `nearest-rank` or `linear`), `error_rate_pct`, `throughput_rps` or `apdex`; `window` is `steady-state` (default, warm-up excluded) or `full`. Percentiles are exact unless the steady-state window cuts a bucket, which is said in the result (`sketch (≤0.5 % relative error)`).
+- **SLOs** become the gate and the JUnit test cases, one per SLO. `metric` is `p50`, `p90`, `p95`, `p99` (with `percentile_method` `nearest-rank`, `linear` or `ddsketch`), `error_rate_pct`, `throughput_rps` or `apdex`; `window` is `steady-state` (default, warm-up excluded) or `full`. `nearest-rank` is the smallest value with at least q·n values at or below it, `linear` interpolates between ranks. `ddsketch` is accepted but not approximated: Reveal evaluates it like `linear` on its own distribution, and the result says how it was computed (`exact (linear)`). Percentiles are exact unless the steady-state window cuts a bucket, which is said in the result (`sketch (≤0.5 % relative error)`).
 - **Defaults:** `project`, and the scenario or environment when the file defines exactly one. A `--scenario` or `--env` the file does not define is an error.
 - **Version probe:** before the run is recorded, Reveal asks the environment's `version_probe` for the release (10 s timeout, optional bearer token from `token_env`), recorded as `field_sources.release.version: probe`. A failing probe is a warning; `--release` skips it.
-- **Secrets are never in the file:** keys such as `token` or `password`, and credentials in URLs, are refused; name an environment variable instead (`token_env`, `url_env`). Unknown keys are warned about.
+- **Secrets do not belong in the file**, which is committed: keys such as `token`, `password` or `secret` anywhere (extensions included), and credentials in URLs, are warned about; name an environment variable instead (`token_env`, `url_env`). Unknown keys are warned about too. `token_env` must not name a CI system's own credential (`GITHUB_TOKEN`, `GH_TOKEN`, `ACTIONS_*`, `CI_JOB_TOKEN`, `CI_JOB_JWT*`): anyone who can change the file could send it to a URL of their choice.
 
 Precedence, lowest first: `perfsage.ingest/0` header, CI variables, `perfsage.yaml`, version probe, `--run-context` file, flags.
 
@@ -347,7 +347,7 @@ Precedence, lowest first: `perfsage.ingest/0` header, CI variables, `perfsage.ya
 REVEAL_TOKEN=rvl_… reveal analyze results.jtl --reveal-url https://reveal.example.com --markdown summary.md
 ```
 
-`--reveal-url` (or `--upload` with `integrations.reveal.url`) sends the file with a PerfSage Run Context document (run id, project, scenario, release, environment, CI, the system under test and load profile from `perfsage.yaml`, the run window) and the gate, waits for the server, and prints the report URL and the server's baseline. The token, with the `ingest` scope, comes from `REVEAL_TOKEN` or the variable `token_env` names. `--baseline earlier.rvl` compares with a local bundle instead; `--fail-on-regression` exits `3` when an overall metric regressed (a breach, `2`, wins).
+`--reveal-url` (or `--upload` with `integrations.reveal.url`) sends the file with a PerfSage Run Context document (run id, project, scenario, release, environment, CI, the system under test and load profile from `perfsage.yaml`, the run window) and the gate, waits for the server, and prints the report URL and the server's baseline (a server without baselines, such as 2.0, or a failed lookup is a warning; the gate still decides). The token, with the `ingest` scope, comes from `REVEAL_TOKEN` or the variable `token_env` names. `--baseline earlier.rvl` compares with a local bundle instead; `--fail-on-regression` exits `3` when an overall metric regressed (a breach, `2`, wins); without `--baseline` or an upload it is a usage error.
 
 ### GitHub Actions
 
@@ -364,6 +364,8 @@ steps:
 
 The action downloads the release binary for the runner (Linux, macOS, Windows), checks its sha256, runs `reveal analyze` with `./perfsage.yaml`, writes the job summary, keeps one pull-request comment up to date with the verdict and the delta against the baseline, and fails on a breach. Inputs: `config`, `baseline`, `upload`, `fail-on-breach` (default `true`), `fail-on-regression`, `comment`, `args`, `version`, `download-url`. Outputs: `verdict` (`passed`, `breached`, `regressed`), `exit-code`, `report-url`, and the paths of `summary`, `json`, `junit` and `bundle`. See [`action.yml`](action.yml).
 
+The sha256 file comes from the same release (or `download-url`) as the archive, so the check proves the download is complete and unaltered on the way, not who built it: someone who can replace the release assets can replace both. Pin the action to a full commit SHA to be sure its scripts are the ones you reviewed. `reveal` runs without the GitHub token; only `gh` gets it, for the comment, and only a comment written by the same identity (`github-actions[bot]` for the job token) is updated.
+
 ### GitLab CI
 
 ```yaml
@@ -376,7 +378,7 @@ performance:
     REVEAL_RESULTS: results/run.jtl
 ```
 
-Same steps, with a merge-request note (set `REVEAL_GITLAB_TOKEN`, a project access token with the `api` scope), JUnit and a dotenv report (`REVEAL_VERDICT`, `REVEAL_EXIT_CODE`, `REVEAL_REPORT_URL`). Variables are listed in [the template](integrations/gitlab/reveal.gitlab-ci.yml).
+Same steps, with a merge-request note (set `REVEAL_GITLAB_TOKEN`, a project access token with the `api` scope), JUnit and a dotenv report (`REVEAL_VERDICT`, `REVEAL_EXIT_CODE`, `REVEAL_REPORT_URL`). Variables are listed in [the template](integrations/gitlab/reveal.gitlab-ci.yml). Only the token's own note is updated, on a merge request of this project (not a fork's branch with the same name); `reveal` runs without the GitLab token and `CI_JOB_TOKEN`.
 
 ### Run metadata from the command line
 
@@ -445,6 +447,7 @@ git tag v2.1.0 && git push origin main --tags
 cargo test --workspace            # unit, parser, engine, API and CLI tests
 cargo clippy --workspace --all-targets -- -D warnings
 scripts/smoke.sh                  # end-to-end against target/release/reveal
+scripts/test-integrations.sh      # the GitHub and GitLab scripts against a fake gh and GitLab API
 scripts/bench.sh 2GB              # ingest and chart-build timings
 ```
 
@@ -454,9 +457,9 @@ scripts/bench.sh 2GB              # ingest and chart-build timings
 
 | Workflow | Trigger | Action |
 |----------|---------|--------|
-| **rust** | Push & PR | fmt, clippy, tests (Linux, macOS, Windows), end-to-end smoke test |
+| **rust** | Push & PR | fmt, clippy, tests (Linux, macOS, Windows), end-to-end smoke test, the CI scripts against a fake `gh` and GitLab API |
 | **action** | Push & PR | The GitHub Action against a local build: pass, breach, tampered checksum, upload with baseline (Linux, macOS, Windows) |
-| **Release** | Tag `v*` | Binaries for Linux and macOS (x86_64, arm64) and Windows (x86_64), with sha256 files, attached to a GitHub release |
+| **Release** | Tag `v*`; PR (dry run) | Binaries for Linux and macOS (x86_64, arm64) and Windows (x86_64), checked, packaged with sha256 files and installed the way the action does; attached to a GitHub release on tags only |
 | **Docker Publish** | `main` or tag `v*` | Multi-arch image → Docker Hub + README sync |
 
 Secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`; see [`docs/GITHUB_SECRETS.md`](docs/GITHUB_SECRETS.md).

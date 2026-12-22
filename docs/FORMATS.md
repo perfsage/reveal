@@ -37,7 +37,7 @@ Each chart declares what it needs from the source. When the data is missing, the
 
 ## PerfSage ingest records
 
-The contract is section 1 of the [PerfSage wire protocols](https://github.com/perfsage/spec/blob/main/docs/protocols.md). A minimal file:
+The contract is section 1 of the [PerfSage wire protocols](https://github.com/perfsage/spec/blob/main/docs/protocols.md) in [perfsage/spec](https://github.com/perfsage/spec), which also holds the JSON Schema, fixtures and a conformance checker. A minimal file:
 
 ```json
 {"schema": "perfsage.ingest/0", "run": {"schema": "perfsage.run-context/1.0", "run_id": "01JH…", "project": "checkout"}}
@@ -45,4 +45,6 @@ The contract is section 1 of the [PerfSage wire protocols](https://github.com/pe
 {"t": 1772359200500, "e": 843, "l": "POST /cart", "s": false, "c": "500", "m": "Internal Server Error"}
 ```
 
-`u` (active users on that generator) feeds the concurrency charts, `lat` and `con` the timing breakdown. `m`, `tid` and `g` are accepted and not yet used. Unknown fields are ignored. A record missing `t`, `e`, `l` or `s`, with a negative `e`, or with a fractional `t` is rejected and listed with its reason. A header naming another version (`perfsage.ingest/1`) is refused. `reveal gen --format perfsage-ingest` writes a sample.
+`u` (active users on that generator) feeds the concurrency charts, `lat` and `con` the timing breakdown. `m`, `tid` and `g` are accepted and not yet used. Unknown fields are ignored. A line with a `schema` key is a header, whatever its value. A header naming another version (`perfsage.ingest/1`) is refused. `reveal gen --format perfsage-ingest` writes a sample.
+
+Reveal reads a little more than a strict validator accepts: integers may be written as integral floats (`120.0`), and a UTF-8 byte-order mark is skipped. Rejected and listed with the reason: a record missing `t`, `e`, `l` or `s`; a negative or fractional `t` or `e`; a `t` before 2000-01-01 or more than a year ahead of the clock; a `t + e` that overflows. A negative `b`, `sb`, `u`, `lat` or `con` is dropped from its record (counted and reported with an example) and the record kept. The same start-time range applies to every format.
