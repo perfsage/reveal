@@ -242,7 +242,7 @@ Other commands: `reveal gen` (synthetic data in every format), `reveal chart` (c
 |------|-------|
 | **JMeter** | CSV and XML JTL, 2.x to 5.6, any column order |
 | **k6** | `--out json` and `--out csv` |
-| **Locust** | per-request log ([`integrations/locust/reveal_locust.py`](integrations/locust/reveal_locust.py)) or `--csv` stats history |
+| **Locust** | per-request log ([`integrations/locust/reveal_locust.py`](integrations/locust/reveal_locust.py), also in the [`reveal-locust`](integrations/locust/README.md) package) or `--csv` stats history |
 | **Gatling** | `simulation.log` |
 | **Anything else** | any CSV, with a column mapping in the upload form |
 
