@@ -196,7 +196,7 @@ async fn dashboard(State(st): State<AppState>) -> AppResult<Html<String>> {
             "ready": n("READY"),
             "processing": n("PROCESSING") + n("PENDING"),
             "failed": n("FAILED"),
-            "recent": recent.iter().map(api::report_json).collect::<Vec<_>>(),
+            "recent": recent.iter().map(api::report_list_json).collect::<Vec<_>>(),
             "formats": formats_json(),
             "max_upload_bytes": st.settings.max_upload_bytes,
         }),
@@ -212,7 +212,7 @@ async fn reports_page(
     let (rows, total) = st.db.list_reports(&lq).await?;
     let counts: serde_json::Map<String, Value> =
         st.db.count_by_status().await?.into_iter().map(|(s, n)| (s.to_lowercase(), json!(n))).collect();
-    let items: Vec<Value> = rows.iter().map(api::report_json).collect();
+    let items: Vec<Value> = rows.iter().map(api::report_list_json).collect();
     let any_active = rows.iter().any(|r| matches!(r.status.as_str(), "PENDING" | "PROCESSING"));
     let filters = [
         ("q", p.q.clone().unwrap_or_default()),
@@ -306,7 +306,7 @@ async fn compare_page(State(st): State<AppState>, Query(p): Query<CompareParams>
         json!({
             "active": "compare",
             "can_logout": st.settings.admin_password.is_some(),
-            "reports": rows.iter().map(api::report_json).collect::<Vec<_>>(),
+            "reports": rows.iter().map(api::report_list_json).collect::<Vec<_>>(),
             "a": a,
             "b": b,
         }),

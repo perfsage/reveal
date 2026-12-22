@@ -6,6 +6,8 @@ use crate::jobs::recover_interrupted;
 use crate::state::AppState;
 use crate::tokens::{self, Scope, TokenRow};
 use crate::{api, auth, upload, web};
+use axum::body::Body;
+use axum::http::{Request, Uri};
 use axum::middleware;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -32,8 +34,18 @@ pub fn router(state: AppState) -> Router {
         .fallback(web::fallback)
         .layer(middleware::from_fn_with_state(state.clone(), auth::guard))
         .layer(CompressionLayer::new())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+            tracing::debug_span!("request", method = %req.method(), uri = %redacted_uri(req.uri()), version = ?req.version())
+        }))
         .with_state(state)
+}
+
+/// The request URI as logged: a share link's token is a credential, so it is replaced.
+fn redacted_uri(uri: &Uri) -> String {
+    match uri.path().strip_prefix("/s/") {
+        Some(_) => "/s/[redacted]".to_string(),
+        None => uri.to_string(),
+    }
 }
 
 /// Opens the database and builds the state (running the restart-recovery pass).
@@ -202,4 +214,17 @@ pub fn revoke_token_blocking(db_path: &std::path::Path, id: &str) -> Result<(), 
             Err(e) => Err(format!("revoking token {id:?}: {e}")),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_tokens_are_redacted_from_logged_uris() {
+        let uri = |s: &str| s.parse::<Uri>().unwrap();
+        assert_eq!(redacted_uri(&uri("/s/rvs_abc_0123?x=1")), "/s/[redacted]");
+        assert_eq!(redacted_uri(&uri("/reports/abc?tab=1")), "/reports/abc?tab=1");
+        assert_eq!(redacted_uri(&uri("/static/s/x.css")), "/static/s/x.css");
+    }
 }

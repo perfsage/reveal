@@ -189,6 +189,15 @@ pub fn report_json(r: &ReportRow) -> Value {
     })
 }
 
+/// A report in a list: everything but the recorded CI gate, which can be large.
+pub fn report_list_json(r: &ReportRow) -> Value {
+    let mut v = report_json(r);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("gate");
+    }
+    v
+}
+
 // ---- reports -------------------------------------------------------------
 
 #[derive(Default, Deserialize)]
@@ -253,7 +262,7 @@ async fn list_reports(State(st): State<AppState>, Query(p): Query<ListParams>) -
     let counts: serde_json::Map<String, Value> =
         st.db.count_by_status().await?.into_iter().map(|(s, n)| (s.to_lowercase(), json!(n))).collect();
     Ok(Json(json!({
-        "items": rows.iter().map(report_json).collect::<Vec<_>>(),
+        "items": rows.iter().map(report_list_json).collect::<Vec<_>>(),
         "total": total,
         "page": page,
         "per_page": per_page,

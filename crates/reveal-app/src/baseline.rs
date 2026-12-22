@@ -47,14 +47,15 @@ pub fn gate(r: &ReportRow) -> AppResult<Option<Value>> {
     })
 }
 
-/// Whether a ready report passed, and what decided it (`gate` or `slo`).
+/// Whether a ready report passed, and what decided it (`gate` or `slo`). Its data is
+/// loaded either way, since a baseline has to be compared with.
 async fn passed(st: &AppState, r: &ReportRow) -> AppResult<(bool, &'static str)> {
+    let (_, loaded) = api::ready(st, &r.id).await?;
     if let Some(g) = gate(r)? {
         if let Some(p) = g.get("passed").and_then(Value::as_bool) {
             return Ok((p, "gate"));
         }
     }
-    let (_, loaded) = api::ready(st, &r.id).await?;
     Ok((loaded.analysis(&api::effective_slo(st, r).await?).slo_pass, "slo"))
 }
 
@@ -74,14 +75,24 @@ pub async fn find(st: &AppState, r: &ReportRow) -> AppResult<Result<(ReportRow, 
         .earlier_runs(&r.id, project, r.scenario.as_deref(), r.environment.as_deref(), &r.created_at, SCAN)
         .await?;
     let checked = earlier.len();
+    let mut unreadable = 0;
     for candidate in earlier {
-        let (ok, by) = passed(st, &candidate).await?;
-        if ok {
-            return Ok(Ok((candidate, by)));
+        match passed(st, &candidate).await {
+            Ok((true, by)) => return Ok(Ok((candidate, by))),
+            Ok((false, _)) => {}
+            Err(e) => {
+                unreadable += 1;
+                tracing::warn!(report_id = %r.id, candidate = %candidate.id, error = %e,
+                    "skipping an earlier run that cannot be read as a baseline candidate");
+            }
         }
     }
+    let skipped = match unreadable {
+        0 => String::new(),
+        n => format!(", {n} of them unreadable and skipped"),
+    };
     Ok(Err(format!(
-        "no earlier passing run of project {project:?}, scenario {}, environment {} ({checked} earlier run{} checked)",
+        "no earlier passing run of project {project:?}, scenario {}, environment {} ({checked} earlier run{} checked{skipped})",
         shown(&r.scenario),
         shown(&r.environment),
         if checked == 1 { "" } else { "s" },

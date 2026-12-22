@@ -42,11 +42,22 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if let AppError::Internal(msg) = &self {
-            tracing::error!(error = %msg, "internal error");
-        }
-        (self.status(), Json(json!({"detail": self.to_string()}))).into_response()
+        let detail = match &self {
+            // The message can name files and database details; it goes to the log only.
+            AppError::Internal(msg) => {
+                let reference = reference();
+                tracing::error!(error = %msg, %reference, "internal error");
+                format!("Internal server error (reference {reference}); the server log has the details.")
+            }
+            other => other.to_string(),
+        };
+        (self.status(), Json(json!({"detail": detail}))).into_response()
     }
+}
+
+/// A short id that ties an error response to its log line.
+fn reference() -> String {
+    uuid::Uuid::new_v4().simple().to_string()[..12].to_string()
 }
 
 impl From<sqlx::Error> for AppError {
