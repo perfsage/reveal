@@ -10,6 +10,7 @@ use axum::middleware;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
@@ -142,7 +143,8 @@ pub async fn serve(settings: Settings) -> Result<(), String> {
     });
     let listener = tokio::net::TcpListener::bind(bind).await.map_err(|e| format!("binding {addr}: {e}"))?;
     tracing::info!(%addr, version = env!("CARGO_PKG_VERSION"), "PerfSage Reveal listening");
-    axum::serve(listener, router(st))
+    // The peer address drives the login rate limit.
+    axum::serve(listener, router(st).into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("serving on {addr}: {e}"))

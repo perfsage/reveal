@@ -10,12 +10,13 @@ Version numbers follow [Semantic Versioning](https://semver.org/) and align with
 - **Listening beyond the local machine needs authentication.** Set `PERFSAGE_ADMIN_PASSWORD` (or create a token, or configure an SSO proxy header), or set `REVEAL_INSECURE_NO_AUTH=true`. Docker and Compose users must add one of these or the container exits with an explanation. A `.env` copied from 2.0 contains `HOST=0.0.0.0`, so the same applies to it.
 - Reverse proxies must pass the original `Host` header: browser posts with a mismatching `Origin` are refused.
 - Without authentication, a loopback server answers only to `localhost`, `127.0.0.1` and `[::1]`; other `Host` names get `421`. A local reverse proxy needs `REVEAL_ALLOWED_HOSTS`.
+- With `REVEAL_TRUSTED_USER_HEADER` set, the same `Host` restriction applies to every request on any bind address: set `REVEAL_ALLOWED_HOSTS` to the public hostname.
 - New bundles use the `RVL2` format, which 2.0 cannot read; 2.1 still reads `RVL1`.
 
 ### Added
 - **Run metadata:** project, scenario, run id, release, git SHA, environment, testbed fingerprint, CI provider and build URL, branch, tags and a PerfSage Run Context document, accepted by every upload endpoint. `GET|PATCH /api/reports/{id}/metadata`, list filters `project`, `scenario`, `environment`, chips and an edit form on the report page, and new columns in the report list.
 - `reveal analyze --project --scenario --release --env --tag --run-context`, with CI variables captured from GitHub Actions, GitLab CI and Jenkins, reported under `run` in `--json`.
-- **Authentication:** scoped API tokens (`reveal token create|list|revoke`, only the secret's SHA-256 is stored), an admin sign-in form, a trusted SSO proxy header, and an Origin check on browser posts, a `Host` allow-list against DNS rebinding, and a server-wide login rate limit. `reveal serve --insecure-no-auth`.
+- **Authentication:** scoped API tokens (`reveal token create|list|revoke`, only the secret's SHA-256 is stored), an admin sign-in form, a trusted SSO proxy header, and an Origin check on browser posts, a `Host` allow-list against DNS rebinding, and a per-address login rate limit (`REVEAL_TRUSTED_PROXY` behind a proxy). `reveal serve --insecure-no-auth`.
 
 ### Changed
 - Report bundles carry a schema version, so later releases can change the report layout without breaking stored ones.

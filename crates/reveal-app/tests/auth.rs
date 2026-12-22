@@ -1,6 +1,7 @@
 //! Bind safety, token scopes, the login cookie, trusted-header SSO and Origin checks.
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
@@ -8,6 +9,8 @@ use reveal_app::app::{build_state, router, serve};
 use reveal_app::config::Settings;
 use reveal_app::state::AppState;
 use reveal_app::tokens::{self, Scope};
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 fn settings(dir: &std::path::Path) -> Settings {
@@ -24,6 +27,7 @@ fn settings(dir: &std::path::Path) -> Settings {
         trusted_user_header: None,
         insecure_no_auth: false,
         allowed_hosts: Vec::new(),
+        trusted_proxy: false,
     }
 }
 
@@ -63,6 +67,21 @@ impl Harness {
             req = req.header(*k, *v);
         }
         let res = self.app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        Resp { status, headers, text: String::from_utf8_lossy(&body).into_owned() }
+    }
+    /// A login attempt arriving from `peer`.
+    async fn login(&self, peer: &str, password: &str, forwarded_for: Option<&str>) -> Resp {
+        let mut req = Request::post("/login")
+            .header("host", "localhost:8000")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 40000)));
+        if let Some(chain) = forwarded_for {
+            req = req.header("x-forwarded-for", chain);
+        }
+        let req = req.body(Body::from(format!("password={password}"))).unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
         let (status, headers) = (res.status(), res.headers().clone());
         let body = res.into_body().collect().await.unwrap().to_bytes();
         Resp { status, headers, text: String::from_utf8_lossy(&body).into_owned() }
@@ -398,4 +417,109 @@ async fn an_exposed_sso_header_only_server_warns_at_startup() {
     s.admin_password = None;
     s.host = "127.0.0.1".into();
     assert!(check_bind(&s, &st.db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_sso_header_is_only_honoured_for_allowed_hosts() {
+    for bind in ["127.0.0.1", "0.0.0.0"] {
+        let h = harness(|s| {
+            s.host = bind.into();
+            s.trusted_user_header = Some("x-forwarded-user".into());
+            s.admin_password = Some("pw".into());
+            s.allowed_hosts = vec!["reveal.corp".into()];
+        })
+        .await;
+        let rebound = [
+            ("host", "evil.example:8000"),
+            ("origin", "http://evil.example:8000"),
+            ("x-forwarded-user", "mallory"),
+            FORM,
+        ];
+        for (method, path) in [(Method::GET, "/api/reports"), (Method::POST, "/api/settings/ai-key")] {
+            let r = h.send(method, path, &rebound, "provider=openai&api_key=sk-evil").await;
+            assert_eq!(r.status, StatusCode::MISDIRECTED_REQUEST, "{bind} {path}: {}", r.text);
+            assert!(r.text.contains("REVEAL_ALLOWED_HOSTS"), "{}", r.text);
+        }
+        assert_eq!(h.st.db.setting("openai_key").await.unwrap(), None);
+        for host in ["localhost:8000", "127.0.0.1", "[::1]:8000", "reveal.corp"] {
+            let r = h.get("/api/reports", &[("host", host), ("x-forwarded-user", "ana")]).await;
+            assert_eq!(r.status, StatusCode::OK, "{bind} {host}");
+        }
+        // Tokens and sessions work as before on an allowed host.
+        let token = h.token(Scope::Read).await;
+        let r = h.get("/api/reports", &[("host", "reveal.corp"), ("authorization", &token)]).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let cookie = h.login("10.0.0.1", "pw", None).await.header("set-cookie").to_string();
+        let cookie = cookie.split(';').next().unwrap();
+        let r = h.get("/api/reports", &[("host", "reveal.corp"), ("cookie", cookie)]).await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    // Without the SSO header, credentials alone decide: any host name is served.
+    let h = harness(|s| s.host = "0.0.0.0".into()).await;
+    let token = h.token(Scope::Read).await;
+    let r = h.get("/api/reports", &[("host", "10.1.2.3:8000"), ("authorization", &token)]).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_burst_of_failures_from_one_address_does_not_lock_out_another() {
+    let h = harness(|s| s.admin_password = Some("pw".into())).await;
+    let attack = async {
+        let wrong = || h.login("203.0.113.9", "nope", None);
+        let all = tokio::join!(wrong(), wrong(), wrong(), wrong(), wrong(), wrong(), wrong(), wrong());
+        [all.0, all.1, all.2, all.3, all.4, all.5, all.6, all.7].map(|r| r.status)
+    };
+    let admin = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        (h.login("198.51.100.1", "pw", None).await.status, started.elapsed())
+    };
+    let (statuses, (status, waited)) = tokio::join!(attack, admin);
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert!(waited < Duration::from_millis(400), "{waited:?}");
+    let count = |s| statuses.iter().filter(|x| **x == s).count();
+    assert_eq!(
+        (count(StatusCode::UNAUTHORIZED), count(StatusCode::TOO_MANY_REQUESTS)),
+        (4, 4),
+        "{statuses:?}"
+    );
+    // The attacking address itself gets in with the right password once its queue has drained.
+    assert_eq!(h.login("203.0.113.9", "pw", None).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn hanging_up_does_not_skip_the_failure_delay() {
+    let h = harness(|s| s.admin_password = Some("pw".into())).await;
+    let hung_up = tokio::time::timeout(Duration::from_millis(50), h.login("203.0.113.9", "nope", None)).await;
+    assert!(hung_up.is_err());
+    let started = Instant::now();
+    assert_eq!(h.login("203.0.113.9", "pw", None).await.status, StatusCode::SEE_OTHER);
+    assert!(started.elapsed() >= Duration::from_millis(350), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn forwarded_addresses_are_used_only_behind_a_trusted_proxy() {
+    for trusted in [false, true] {
+        let h = harness(|s| {
+            s.admin_password = Some("pw".into());
+            s.trusted_proxy = trusted;
+        })
+        .await;
+        // The proxy appends the address it saw; anything before it is the client's claim.
+        let wrong = |chain: &'static str| {
+            let h = &h;
+            async move { h.login("10.0.0.2", "nope", Some(chain)).await.status }
+        };
+        let all = tokio::join!(
+            wrong("1.1.1.1, 192.0.2.1"),
+            wrong("2.2.2.2, 192.0.2.1"),
+            wrong("3.3.3.3, 192.0.2.1"),
+            wrong("4.4.4.4, 192.0.2.1"),
+            wrong("5.5.5.5, 192.0.2.1"),
+            wrong("6.6.6.6, 192.0.2.2"),
+        );
+        assert_eq!(all.4, StatusCode::TOO_MANY_REQUESTS, "trusted={trusted}: spoofed entries do not evade");
+        let other = if trusted { StatusCode::UNAUTHORIZED } else { StatusCode::TOO_MANY_REQUESTS };
+        assert_eq!(all.5, other, "trusted={trusted}");
+    }
 }

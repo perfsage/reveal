@@ -31,6 +31,8 @@ pub struct Settings {
     pub insecure_no_auth: bool,
     /// Extra `Host` names served while authentication is off (`REVEAL_ALLOWED_HOSTS`), lower-case.
     pub allowed_hosts: Vec<String>,
+    /// Take the client address from `X-Forwarded-For` (`REVEAL_TRUSTED_PROXY`).
+    pub trusted_proxy: bool,
 }
 
 /// `.env` (without overriding real variables) merged with the process environment.
@@ -87,20 +89,16 @@ impl Settings {
             value: port.to_string(),
             reason: "must be at most 65535".into(),
         })?;
-        let insecure_no_auth = match get("REVEAL_INSECURE_NO_AUTH") {
-            None => false,
+        let flag = |key: &'static str| match get(key) {
+            None => Ok(false),
             Some(v) => match v.to_ascii_lowercase().as_str() {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                _ => {
-                    return Err(ConfigError::Invalid {
-                        key: "REVEAL_INSECURE_NO_AUTH",
-                        value: v,
-                        reason: "use true or false".into(),
-                    })
-                }
+                "true" | "1" => Ok(true),
+                "false" | "0" => Ok(false),
+                _ => Err(ConfigError::Invalid { key, value: v, reason: "use true or false".into() }),
             },
         };
+        let insecure_no_auth = flag("REVEAL_INSECURE_NO_AUTH")?;
+        let trusted_proxy = flag("REVEAL_TRUSTED_PROXY")?;
         let trusted_user_header = match get("REVEAL_TRUSTED_USER_HEADER") {
             None => None,
             Some(v) => {
@@ -148,6 +146,7 @@ impl Settings {
             trusted_user_header,
             insecure_no_auth,
             allowed_hosts,
+            trusted_proxy,
         })
     }
 
@@ -245,6 +244,19 @@ mod tests {
             let e = Settings::from_map(&v).unwrap_err().to_string();
             assert!(e.contains("REVEAL_ALLOWED_HOSTS") && e.contains(bad), "{e}");
         }
+    }
+
+    #[test]
+    fn the_trusted_proxy_flag_defaults_off() {
+        let with = |extra: &[(&str, &str)]| {
+            let mut v = vars(&[("PERFSAGE_SECRET", "s")]);
+            v.extend(vars(extra));
+            Settings::from_map(&v)
+        };
+        assert!(!with(&[]).unwrap().trusted_proxy);
+        assert!(with(&[("REVEAL_TRUSTED_PROXY", "true")]).unwrap().trusted_proxy);
+        let e = with(&[("REVEAL_TRUSTED_PROXY", "10.0.0.1")]).unwrap_err().to_string();
+        assert!(e.contains("REVEAL_TRUSTED_PROXY") && e.contains("10.0.0.1"), "{e}");
     }
 
     #[test]

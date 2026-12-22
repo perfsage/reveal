@@ -6,9 +6,9 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::tokens::{self, hex, Scope};
 use crate::web;
-use axum::extract::{Query, Request, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -17,10 +17,12 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, MutexGuard, Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 const COOKIE: &str = "reveal_session";
 const SESSION_SECS: u64 = 12 * 60 * 60;
@@ -30,49 +32,101 @@ const FAILED_LOGIN_DELAY: Duration = Duration::from_millis(500);
 const MAX_LOGIN_DELAY: Duration = Duration::from_secs(8);
 const FREE_FAILURES: usize = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-/// Attempts that may be queued, the one being checked included.
-const MAX_PENDING_LOGINS: usize = 8;
+/// Attempts one address may have in progress or queued.
+const MAX_PENDING_PER_CLIENT: usize = 4;
+/// The same across all addresses.
+const MAX_PENDING_LOGINS: usize = 32;
 
 fn failure_delay(recent_failures: usize) -> Duration {
     let doublings = recent_failures.saturating_sub(FREE_FAILURES).min(16) as u32;
     FAILED_LOGIN_DELAY.saturating_mul(1 << doublings).min(MAX_LOGIN_DELAY)
 }
 
-/// Server-wide login rate limit: attempts are checked one at a time and a failure holds
-/// the gate for its delay, so parallel guessing is no faster than serial guessing.
+/// Login rate limit per client address: attempts from one address are checked one at a
+/// time and a failure holds that address's gate for its delay. Other addresses do not wait,
+/// so a flood of guesses cannot lock out the administrator. A global ceiling bounds the
+/// attempts in progress across all addresses.
 pub struct LoginThrottle {
-    pending: Semaphore,
-    failures: Mutex<VecDeque<Instant>>,
+    pending: Arc<Semaphore>,
+    clients: std::sync::Mutex<HashMap<IpAddr, Client>>,
+}
+
+#[derive(Clone)]
+struct Client {
+    pending: Arc<Semaphore>,
+    failures: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+impl Client {
+    fn new() -> Client {
+        Client { pending: Arc::new(Semaphore::new(MAX_PENDING_PER_CLIENT)), failures: Arc::default() }
+    }
+
+    /// Whether forgetting this address would loosen its limit.
+    fn is_tracked(&self, now: Instant) -> bool {
+        self.pending.available_permits() < MAX_PENDING_PER_CLIENT
+            || self
+                .failures
+                .try_lock()
+                .map_or(true, |f| f.back().is_some_and(|t| now.duration_since(*t) < FAILURE_WINDOW))
+    }
 }
 
 impl Default for LoginThrottle {
     fn default() -> Self {
-        LoginThrottle { pending: Semaphore::new(MAX_PENDING_LOGINS), failures: Mutex::default() }
+        LoginThrottle { pending: Arc::new(Semaphore::new(MAX_PENDING_LOGINS)), clients: Default::default() }
     }
 }
 
 /// The turn to check one password.
-pub struct Attempt<'a> {
-    failures: MutexGuard<'a, VecDeque<Instant>>,
-    _pending: SemaphorePermit<'a>,
+pub struct Attempt {
+    failures: OwnedMutexGuard<VecDeque<Instant>>,
+    _client: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
 }
 
 impl LoginThrottle {
-    /// Waits for a turn; `None` when too many attempts are already waiting.
-    pub async fn enter(&self) -> Option<Attempt<'_>> {
-        let pending = self.pending.try_acquire().ok()?;
-        Some(Attempt { failures: self.failures.lock().await, _pending: pending })
+    /// Waits for `address`'s turn; `None` when it, or the server, has too many waiting.
+    pub async fn enter(&self, address: IpAddr) -> Option<Attempt> {
+        let (failures, client, global) = {
+            let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            clients.retain(|_, c| c.is_tracked(now));
+            let state = clients.entry(address).or_insert_with(Client::new).clone();
+            let client = state.pending.try_acquire_owned().ok()?;
+            let global = self.pending.clone().try_acquire_owned().ok()?;
+            (state.failures, client, global)
+        };
+        Some(Attempt { failures: failures.lock_owned().await, _client: client, _global: global })
     }
 }
 
-impl Attempt<'_> {
-    /// Records the failure and serves its delay before the next attempt may start.
+impl Attempt {
+    /// Records the failure and serves its delay before the address's next attempt.
     async fn failed(mut self) {
         let now = Instant::now();
         self.failures.retain(|t| now.duration_since(*t) < FAILURE_WINDOW);
         self.failures.push_back(now);
         tokio::time::sleep(failure_delay(self.failures.len())).await;
     }
+}
+
+/// The address a login is rate-limited by: the peer, or behind a trusted proxy the last
+/// `X-Forwarded-For` entry (the one that proxy appended; earlier ones are client-supplied).
+fn client_address(settings: &Settings, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
+    let forwarded = settings.trusted_proxy.then(|| {
+        headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse().ok())
+    });
+    forwarded
+        .flatten()
+        .or_else(|| extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()))
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
 /// Whether requests must authenticate. Any token ever created counts, so revoking the
@@ -244,17 +298,19 @@ fn unauthenticated(st: &AppState, headers: &HeaderMap, uri: &Uri) -> AppResult<R
 async fn authorize(st: &AppState, req: &Parts) -> AppResult<Option<Response>> {
     let (method, uri, headers) = (&req.method, &req.uri, &req.headers);
     let enforced = enforced(st).await?;
-    // Without credentials, a DNS-rebinding page (whose Origin matches its Host) would have
-    // full access, so only names that cannot be rebound are served.
+    // A DNS-rebinding page's Origin matches its Host. Without credentials it would have full
+    // access, and it can send the SSO header itself, so in both cases only names that cannot
+    // be rebound are served.
     let settings = &st.settings;
-    if !enforced && (is_loopback(&settings.host) || !settings.allowed_hosts.is_empty()) {
+    let open = !enforced && (is_loopback(&settings.host) || !settings.allowed_hosts.is_empty());
+    if open || settings.trusted_user_header.is_some() {
         let host = request_host(headers, uri).unwrap_or_default();
         if !host_allowed(host, &settings.allowed_hosts) {
             return Ok(Some(detail(
                 StatusCode::MISDIRECTED_REQUEST,
                 format!(
-                    "Host {host:?} refused: without authentication Reveal answers only to localhost, 127.0.0.1 and [::1]. \
-                     Add the name to REVEAL_ALLOWED_HOSTS or configure authentication"
+                    "Host {host:?} refused: without authentication, or with an SSO header configured, Reveal answers \
+                     only to localhost, 127.0.0.1, [::1] and the names in REVEAL_ALLOWED_HOSTS"
                 ),
             )));
         }
@@ -349,17 +405,22 @@ async fn login_form(State(st): State<AppState>, Query(p): Query<LoginParams>) ->
 async fn login(
     State(st): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Form(form): Form<LoginParams>,
 ) -> AppResult<Response> {
     let expected = password(&st)?;
-    let Some(attempt) = st.logins.enter().await else {
+    let address = client_address(&st.settings, &headers, &extensions);
+    let Some(attempt) = st.logins.enter(address).await else {
         let page = login_page(&form.next, Some("Too many sign-in attempts. Try again in a moment."))?;
         return Ok((StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "5")], page).into_response());
     };
     let matches = Sha256::digest(form.password.as_bytes()).ct_eq(&Sha256::digest(expected.as_bytes()));
     if !bool::from(matches) {
-        tracing::warn!("failed admin login");
-        attempt.failed().await;
+        tracing::warn!(%address, "failed admin login");
+        // Spawned so that hanging up does not release the gate early.
+        tokio::spawn(attempt.failed())
+            .await
+            .map_err(|e| AppError::Internal(format!("delaying a failed login from {address}: {e}")))?;
         return Ok(
             (StatusCode::UNAUTHORIZED, login_page(&form.next, Some("Wrong password."))?).into_response()
         );
@@ -393,14 +454,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_bounded_number_of_attempts_may_wait() {
+    async fn attempts_are_bounded_per_address_and_overall() {
         let throttle = LoginThrottle::default();
-        let current = throttle.enter().await.unwrap();
-        let mut waiting: Vec<_> = (1..MAX_PENDING_LOGINS).map(|_| Box::pin(throttle.enter())).collect();
+        let address = |n: usize| IpAddr::V4(Ipv4Addr::new(10, 0, 0, n as u8));
+        let current = throttle.enter(address(0)).await.unwrap();
+        let mut waiting: Vec<_> =
+            (1..MAX_PENDING_PER_CLIENT).map(|_| Box::pin(throttle.enter(address(0)))).collect();
         for w in &mut waiting {
-            assert!(futures_util::poll!(w.as_mut()).is_pending(), "one attempt is evaluated at a time");
+            assert!(futures_util::poll!(w.as_mut()).is_pending(), "one attempt per address at a time");
         }
-        assert!(throttle.enter().await.is_none(), "the queue is full");
-        drop(current);
+        assert!(throttle.enter(address(0)).await.is_none(), "this address's queue is full");
+        let mut others = Vec::new();
+        for n in MAX_PENDING_PER_CLIENT..MAX_PENDING_LOGINS {
+            others.push(throttle.enter(address(n)).await.expect("other addresses do not wait"));
+        }
+        assert!(throttle.enter(address(200)).await.is_none(), "global ceiling");
+        drop((current, waiting, others));
+        assert!(throttle.enter(address(200)).await.is_some());
     }
 }

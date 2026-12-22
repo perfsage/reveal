@@ -34,6 +34,7 @@ async fn harness_chrome(max_upload: u64, chrome_bin: Option<&str>) -> Harness {
         trusted_user_header: None,
         insecure_no_auth: false,
         allowed_hosts: Vec::new(),
+        trusted_proxy: false,
     };
     let st = build_state(settings).await.unwrap();
     Harness { app: router(st), _dir: dir }
