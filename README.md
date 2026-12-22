@@ -47,8 +47,11 @@ docker run -d \
   -p 8000:8000 \
   -v perfsage-reveal-data:/app/data \
   -e PERFSAGE_SECRET="change-me-to-a-32-char-random-string" \
+  -e PERFSAGE_ADMIN_PASSWORD="choose-a-password" \
   aashu3201/reveal:latest
 ```
+
+From 2.1 the server refuses to listen beyond the local machine without authentication; see [Securing Reveal](#securing-reveal).
 
 Open **[http://localhost:8000](http://localhost:8000)** → drop a results file → get answers.
 
@@ -143,7 +146,7 @@ git clone https://github.com/perfsage/reveal.git
 cd reveal
 
 cp .env.example .env
-# Set PERFSAGE_SECRET to a random 32+ character string
+# Set PERFSAGE_SECRET to a random 32+ character string and PERFSAGE_ADMIN_PASSWORD
 
 docker compose up -d
 ```
@@ -200,9 +203,57 @@ Reports keep their names, SLO overrides and AI insights. See the [CHANGELOG](CHA
 | `DATABASE_URL` | `sqlite:///./data/perfsage.db` | Report metadata |
 | `DATA_DIR` | `data` | Report bundles and exports: **mount a volume** |
 | `MAX_UPLOAD_BYTES` | `68719476736` (64 GiB) | Max upload size; files are streamed, not buffered |
-| `HOST` / `PORT` | `0.0.0.0` / `8000` | Bind address |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | Bind address (the Docker image sets `0.0.0.0`) |
+| `PERFSAGE_ADMIN_PASSWORD` | unset | Enables the browser sign-in form |
+| `REVEAL_TRUSTED_USER_HEADER` | unset | Header an SSO proxy sets to the signed-in user |
+| `REVEAL_INSECURE_NO_AUTH` | `false` | Listen beyond this machine without authentication |
 | `CHROME_BIN` | auto-detected | Chrome or Chromium for PDF export |
 | `DEBUG` | `false` | Verbose logging |
+
+---
+
+## Securing Reveal
+
+On `127.0.0.1` (the default) Reveal needs no sign-in. To listen on any other address, configure authentication, or it refuses to start. `--insecure-no-auth` / `REVEAL_INSECURE_NO_AUTH=true` overrides that: anyone who can reach the port can then read and delete reports.
+
+- **Browser sign-in:** set `PERFSAGE_ADMIN_PASSWORD`. Sessions last 12 hours and end when the password changes.
+- **API tokens** for CI and scripts, sent as `Authorization: Bearer <token>`:
+
+  ```bash
+  reveal token create --name ci --scope ingest   # prints rvl_<id>_<secret> once
+  reveal token list
+  reveal token revoke <id>
+  ```
+
+  | Scope | Allows |
+  |-------|--------|
+  | `read` | every `GET` |
+  | `ingest` | upload, cancel an upload, `read` |
+  | `write` | run metadata, SLO, rename, AI insights, `read` |
+  | `admin` | everything, including delete, flush and settings |
+
+  Run `token` commands with the same `DATABASE_URL` as the server (in Docker: `docker exec perfsage-reveal reveal token create …`). Creating the first token turns authentication on, even on `127.0.0.1`; with tokens alone the browser UI is closed, so set a password too.
+- **SSO proxy** (oauth2-proxy, Pomerium, Cloudflare Access): set `REVEAL_TRUSTED_USER_HEADER=X-Forwarded-User` (or the header your proxy sends). A request carrying it is signed in as admin, so the proxy **must** be the only way to reach Reveal and **must** overwrite any client-supplied value. It must also pass the original `Host` header through: browser posts whose `Origin` does not match `Host` are refused.
+
+Use HTTPS (a reverse proxy) on anything but a trusted network. `/healthz` is always open.
+
+---
+
+## Run metadata
+
+Say which project, scenario, release and environment a run belongs to: on upload, on the report page ("Edit run details"), or through the API.
+
+```bash
+curl -H "Authorization: Bearer $REVEAL_TOKEN" \
+     -F project=checkout -F scenario=peak -F release_version=1.4.3 -F environment=perf-lab \
+     -F 'tags={"nightly":"yes"}' -F file=@results.jtl \
+     http://localhost:8000/api/uploads/upload
+```
+
+Fields: `project`, `scenario`, `run_id` (unique; a repeat is `409`), `release_version`, `git_sha`, `environment`, `testbed_fingerprint`, `ci_provider`, `ci_build_url`, `branch`, `tags`, and `run_context` (a PerfSage Run Context JSON document, kept as sent). They work as form fields or query parameters on every upload endpoint.
+
+- `GET` / `PATCH /api/reports/{id}/metadata`: read or partially update (`null` clears).
+- `GET /api/reports?project=…&scenario=…&environment=…`: filter the list.
 
 ---
 
@@ -232,7 +283,16 @@ reveal analyze results.jtl --p90-ms 800 --p99-ms 2500 --error-rate-pct 1 \
 
 Exit status `2` means an objective was breached; `1` is an error (bad input, unreadable file). `--junit` writes one test case for the whole run and one per label, so CI shows which transactions failed. `--json` prints the full analysis on stdout.
 
-Other commands: `reveal gen` (synthetic data in every format), `reveal chart` (chart payloads as JSON), `reveal migrate`.
+Record what was tested; `--json` returns it under `run`:
+
+```bash
+reveal analyze results.jtl --project checkout --scenario peak --release 1.4.3 \
+       --env perf-lab --tag nightly=yes --run-context run-context.json --json
+```
+
+Commit, branch and build URL are picked up from GitHub Actions, GitLab CI and Jenkins; the run context file overrides them and flags override both. `analyze` does not upload: send the same values with the upload to store them on a server.
+
+Other commands: `reveal token` (API tokens), `reveal gen` (synthetic data in every format), `reveal chart` (chart payloads as JSON), `reveal migrate`.
 
 ---
 

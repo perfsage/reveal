@@ -7,7 +7,7 @@ alwaysApply: true
 
 ## Layout
 - `crates/reveal-engine`: parsers, rollups, analysis, charts. `reveal-app`: axum server and UI. `reveal-cli`: the `reveal` binary (`serve`, `analyze`, `chart`, `gen`, `migrate`).
-- One streaming pass makes thread-local mergeable `Rollup`s, frozen into a `Report` and stored as `report.rvl` (`RVL1` + zstd(bincode)). Charts and analysis read only the `Report`, never raw rows.
+- One streaming pass makes thread-local mergeable `Rollup`s, frozen into a `Report` and stored as `report.rvl` (`RVL2` + u16 schema + u64 length + zstd(bincode); `RVL1` still read). Charts and analysis read only the `Report`, never raw rows.
 - Version lives in `VERSION` and workspace `Cargo.toml`; keep them equal. Product name: **PerfSage Reveal**; image `aashu3201/reveal`, GitHub `perfsage/reveal`.
 
 ## Engine
@@ -16,6 +16,14 @@ alwaysApply: true
 - Chart payloads are ECharts options built server-side: `Chart{status ok|empty|unavailable, note, height, kind echarts|table}`. Each chart declares a `Need` (`Requests`, `Bytes`, `Threads`, `Components`); unavailable ones carry a reason. Add a chart: `CHARTS` entry + builder + match arm in `charts::build`.
 - Behaviour changes vs 1.x (keep documented): Apdex uses configured T, headline error rate is the true overall rate (`error_rate_label_mean_pct` keeps the 1.x figure), bytes chart is bytes/s.
 - Generic CSV with no success column derives success from an HTTP status below 400 (Fractional ts mode only; JMeter is unaffected).
+
+- bincode is positional: any change to `Report` must bump `bundle::SCHEMA_VERSION` and keep a frozen copy of the old layout mapped in `decode` (the committed `rvl1-sample.rvl` fixture pins schema 1).
+
+## Run metadata and auth (2.1)
+- Model and validation: `reveal-engine::run` (server and CLI). Precedence: CI < Run Context < query/flags < form; PATCH marks `manual`. New field: `TEXT_FIELDS`, `CONTEXT_PATHS`, `db::ADDED_COLUMNS`, `REPORT_COLS`, `ReportRow`.
+- Metadata lives in SQLite only; errors are 422, duplicate `run_id` 409 (a failed report releases it). HTMX edits get 200 with the error in the panel.
+- `auth::guard` wraps every route; unlisted unsafe routes need `admin`, so give new write routes a scope in `required_scope`.
+- Auth is enforced by password, SSO header, any token ever created, or a non-loopback bind without `insecure_no_auth`. `HOST` defaults to `127.0.0.1`; containers set `0.0.0.0` plus a password.
 
 ## Server and UI
 - minijinja templates + rust-embed (`debug-embed`, so assets are baked in even in debug builds: rebuild after editing `assets/`). HTMX 1.9.12 and ECharts 5.5.1 are vendored; no CDN.

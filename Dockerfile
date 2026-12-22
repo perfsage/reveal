@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 1000 --create-home reveal \
     && mkdir -p /app/data && chown -R reveal:reveal /app
 WORKDIR /app
+# The container listens on all interfaces, so `serve` needs authentication: pass
+# PERFSAGE_ADMIN_PASSWORD (recommended) or, to run open, REVEAL_INSECURE_NO_AUTH=true.
 ENV CHROME_BIN=/usr/bin/chromium \
     DATA_DIR=/app/data \
     DATABASE_URL=/app/data/perfsage.db \

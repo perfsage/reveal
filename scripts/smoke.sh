@@ -7,7 +7,7 @@ BIN="${1:-target/release/reveal}"
 PORT="${SMOKE_PORT:-18765}"
 BASE="http://127.0.0.1:${PORT}"
 WORK="$(mktemp -d)"
-trap 'kill "${SERVER_PID:-0}" 2>/dev/null || true; rm -rf "$WORK"' EXIT
+trap 'for pid in "${SERVER_PID:-}" "${AUTH_PID:-}"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; done; rm -rf "$WORK"' EXIT
 
 fail() { echo "smoke: FAILED: $*" >&2; exit 1; }
 # Fetches a URL and checks that the body contains a fixed string (no early-close SIGPIPE under pipefail).
@@ -71,4 +71,38 @@ fi
 code="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/reports/does-not-exist")"
 [ "$code" = 404 ] || fail "missing report returned $code, expected 404"
 
-echo "smoke: OK (3 uploads, analysis, charts, pages, compare, exports)"
+# Run metadata survives the round trip.
+curl -fs -X PATCH -H 'content-type: application/json' -d '{"release_version":"9.9"}' "$BASE/api/reports/$A/metadata" >/dev/null \
+  || fail "metadata PATCH failed"
+[ "$(curl -fs "$BASE/api/reports/$A/metadata" | json "d['release_version']")" = 9.9 ] || fail "metadata was not stored"
+
+# A second server with authentication: refusal, password login and token scopes.
+AUTH_PORT=$((PORT + 1))
+AUTH="http://127.0.0.1:${AUTH_PORT}"
+AUTH_DB="$WORK/auth/perfsage.db"
+if PERFSAGE_SECRET=smoke-secret DATA_DIR="$WORK/auth" DATABASE_URL="$AUTH_DB" PERFSAGE_ADMIN_PASSWORD= \
+  "$BIN" serve --host 0.0.0.0 --port "$AUTH_PORT" >"$WORK/refused.log" 2>&1; then
+  fail "server started on 0.0.0.0 without authentication"
+fi
+grep -qF -- "--insecure-no-auth" "$WORK/refused.log" || fail "refusal does not explain how to proceed"
+
+READ="$("$BIN" token create --name smoke-read --scope read --database "$AUTH_DB" 2>/dev/null)"
+INGEST="$("$BIN" token create --name smoke-ingest --scope ingest --database "$AUTH_DB" 2>/dev/null)"
+PERFSAGE_SECRET=smoke-secret DATA_DIR="$WORK/auth" DATABASE_URL="$AUTH_DB" PERFSAGE_ADMIN_PASSWORD=smoke-pass \
+  "$BIN" serve --host 0.0.0.0 --port "$AUTH_PORT" >"$WORK/auth.log" 2>&1 &
+AUTH_PID=$!
+for _ in $(seq 1 100); do
+  curl -fs "$AUTH/healthz" >/dev/null 2>&1 && break
+  kill -0 "$AUTH_PID" 2>/dev/null || { cat "$WORK/auth.log" >&2; fail "authenticated server exited during startup"; }
+  sleep 0.1
+done
+
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+[ "$(status "$AUTH/api/reports")" = 401 ] || fail "anonymous request was not rejected"
+[ "$(status -H "Authorization: Bearer $READ" "$AUTH/api/reports")" = 200 ] || fail "read token cannot list"
+[ "$(status -H "Authorization: Bearer $READ" -F "file=@$WORK/a.jtl" "$AUTH/api/uploads/upload")" = 403 ] || fail "read token could upload"
+[ "$(status -H "Authorization: Bearer $INGEST" -F "file=@$WORK/a.jtl" "$AUTH/api/uploads/upload")" = 202 ] || fail "ingest token cannot upload"
+[ "$(status -c "$WORK/jar" -d password=smoke-pass "$AUTH/login")" = 303 ] || fail "password login failed"
+[ "$(status -b "$WORK/jar" "$AUTH/reports")" = 200 ] || fail "session cookie does not open the UI"
+
+echo "smoke: OK (3 uploads, analysis, charts, pages, compare, exports, metadata, auth)"

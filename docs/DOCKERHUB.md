@@ -28,8 +28,11 @@ docker run -d \
   -p 8000:8000 \
   -v perfsage-reveal-data:/app/data \
   -e PERFSAGE_SECRET="your-32-char-random-secret-here" \
+  -e PERFSAGE_ADMIN_PASSWORD="choose-a-password" \
   aashu3201/reveal:latest
 ```
+
+From 2.1 the container needs `PERFSAGE_ADMIN_PASSWORD` (recommended) or `REVEAL_INSECURE_NO_AUTH=true`, or it refuses to start.
 
 Open **http://localhost:8000** → upload a results file → explore charts → export HTML or PDF.
 
@@ -55,6 +58,11 @@ Open **http://localhost:8000** → upload a results file → explore charts → 
 | `MAX_UPLOAD_BYTES` | `68719476736` (64 GiB) | No |
 | `CHROME_BIN` | `/usr/bin/chromium` | No: used for PDF export |
 | `DEBUG` | `false` | No |
+| `PERFSAGE_ADMIN_PASSWORD` | — | **Yes**, unless running open — browser sign-in |
+| `REVEAL_INSECURE_NO_AUTH` | `false` | Set `true` to run without authentication |
+| `REVEAL_TRUSTED_USER_HEADER` | — | No — header set by your SSO proxy |
+
+API tokens: `docker exec perfsage-reveal reveal token create --name ci --scope ingest`. See [Securing Reveal](https://github.com/perfsage/reveal#securing-reveal).
 
 ---
 
@@ -89,7 +97,7 @@ Browser (HTMX + ECharts)
 ```bash
 git clone https://github.com/perfsage/reveal.git
 cd reveal
-cp .env.example .env   # set PERFSAGE_SECRET
+cp .env.example .env   # set PERFSAGE_SECRET and PERFSAGE_ADMIN_PASSWORD
 docker compose up -d
 ```
 
