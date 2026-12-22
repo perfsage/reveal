@@ -299,6 +299,27 @@ impl RunMetadata {
         Ok(())
     }
 
+    /// Applies every value `top` has over this one, keeping `top`'s sources. Tags merge,
+    /// with `top` winning per key; `top`'s Run Context document replaces this one's.
+    pub fn overlay(&mut self, top: &RunMetadata) -> Result<(), RunError> {
+        let mut next = self.clone();
+        for (field, path) in CONTEXT_PATHS {
+            if let Some(v) = top.get(field) {
+                next.put(field, v, top.field_sources.get(path).map(String::as_str))?;
+            }
+        }
+        if !top.tags.is_empty() {
+            let mut tags = next.tags.clone();
+            tags.extend(top.tags.iter().map(|(k, v)| (k.clone(), v.clone())));
+            next.put_tags(tags, top.field_sources.get("tags").map(String::as_str))?;
+        }
+        if top.run_context_json.is_some() {
+            next.run_context_json.clone_from(&top.run_context_json);
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// Fills fields from GitHub Actions, GitLab CI or Jenkins variables. A value Reveal
     /// cannot store is skipped and returned, so that CI detection never fails a run.
     #[must_use = "report the skipped values"]
@@ -354,6 +375,29 @@ mod tests {
         assert_eq!(m.get("project"), None);
         assert_eq!(m.field_sources["project"], "manual");
         assert!(m.set("nope", "x", "flag").unwrap_err().to_string().contains("nope"));
+    }
+
+    #[test]
+    fn overlay_keeps_the_top_values_and_sources() {
+        let mut base = RunMetadata::default();
+        base.set("project", "base", "flag").unwrap();
+        base.set("scenario", "keep", "ci").unwrap();
+        base.set_tags_json(r#"{"a":"1","b":"1"}"#, "ci").unwrap();
+        let mut top = RunMetadata::default();
+        top.apply_context(r#"{"schema":"perfsage.run-context/1.0","run_id":"r","project":"top","release":{"version":"2","source":"probe"}}"#, None)
+            .unwrap();
+        top.set_tags_json(r#"{"b":"2"}"#, "flag").unwrap();
+        base.overlay(&top).unwrap();
+        assert_eq!(
+            (base.get("project"), base.get("scenario"), base.get("release_version")),
+            (Some("top"), Some("keep"), Some("2"))
+        );
+        assert_eq!(base.field_sources.get("project"), None, "the document did not say");
+        assert_eq!(base.field_sources["scenario"], "ci");
+        assert_eq!(base.field_sources["release.version"], "probe");
+        assert_eq!((base.tags["a"].as_str(), base.tags["b"].as_str()), ("1", "2"));
+        assert_eq!(base.field_sources["tags"], "flag");
+        assert!(base.run_context_json.as_deref().unwrap().contains("\"run_id\":\"r\""));
     }
 
     #[test]

@@ -280,13 +280,15 @@ fn check_secrets(v: &Value, path: &str) -> Result<(), ProjectError> {
                 if key.ends_with("_env") {
                     match child {
                         Value::String(s) if is_env_name(s) => {}
-                        other => return Err(err(
-                            &at,
-                            format!(
+                        other => {
+                            return Err(err(
+                                &at,
+                                format!(
                                 "must be an environment variable name (letters, digits and _, not starting \
                                      with a digit), got {other}"
                             ),
-                        )),
+                            ))
+                        }
                     }
                 }
                 if key == "url" || key.ends_with("_url") {

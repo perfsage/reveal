@@ -28,12 +28,10 @@ pub struct RunArgs {
 }
 
 impl RunArgs {
-    /// CI variables, then the Run Context file, then flags (later wins).
+    /// The Run Context file, then flags (later wins). Lower layers are applied by
+    /// [`crate::context::resolve`].
     pub fn resolve(&self) -> Result<RunMetadata, String> {
         let mut m = RunMetadata::default();
-        for skipped in m.apply_ci(|k| std::env::var(k).ok()) {
-            eprintln!("warning: skipping a CI variable: {skipped}");
-        }
         if let Some(path) = &self.run_context {
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("reading run context {}: {e}", path.display()))?;
