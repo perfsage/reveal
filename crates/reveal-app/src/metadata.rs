@@ -3,9 +3,11 @@
 use crate::api;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::web;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use reveal_engine::run::{tags_from_value, RunError, RunMetadata, TEXT_FIELDS};
 use serde_json::value::RawValue;
@@ -147,15 +149,29 @@ pub async fn patch_metadata(
     Path(id): Path<String>,
     headers: HeaderMap,
     body: Bytes,
-) -> AppResult<Json<RunMetadata>> {
-    let mut m = api::row(&st, &id).await?.run_metadata()?;
-    if is_form(&headers) {
-        let form: HashMap<String, String> = serde_urlencoded::from_bytes(&body)
-            .map_err(|e| unprocessable(format!("unreadable form body ({e})")))?;
-        patch_form(&mut m, &form)?;
-    } else {
-        patch_json(&mut m, &body)?;
+) -> AppResult<Response> {
+    let stored = api::row(&st, &id).await?.run_metadata()?;
+    let mut next = stored.clone();
+    let form: Option<HashMap<String, String>> = is_form(&headers)
+        .then(|| serde_urlencoded::from_bytes(&body))
+        .transpose()
+        .map_err(|e| unprocessable(format!("unreadable form body ({e})")))?;
+    let patched = match &form {
+        Some(form) => patch_form(&mut next, form),
+        None => patch_json(&mut next, &body),
+    };
+    let saved = match patched {
+        Ok(()) => st.db.set_run_metadata(&id, &next).await,
+        Err(e) => Err(e),
+    };
+    let htmx_form = form.as_ref().filter(|_| headers.contains_key("hx-request"));
+    match (saved, htmx_form) {
+        (Ok(()), None) => Ok(Json(next).into_response()),
+        (Ok(()), Some(_)) => Ok(web::run_meta_fragment(&id, &next, None)?.into_response()),
+        // htmx only swaps successful responses, so the panel carries the error.
+        (Err(e @ (AppError::Unprocessable(_) | AppError::Conflict(_))), Some(form)) => {
+            Ok(web::run_meta_fragment(&id, &stored, Some((form, &e.to_string())))?.into_response())
+        }
+        (Err(e), _) => Err(e),
     }
-    st.db.set_run_metadata(&id, &m).await?;
-    Ok(Json(m))
 }

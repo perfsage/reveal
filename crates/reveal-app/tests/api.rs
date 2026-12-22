@@ -771,3 +771,64 @@ async fn report_list_filters_by_project_scenario_and_environment() {
         assert_eq!(v["total"], total, "{query}");
     }
 }
+
+#[tokio::test]
+async fn pages_show_run_metadata_and_the_edit_form_patches_it() {
+    let h = harness().await;
+    let up = h
+        .upload(
+            "run.jtl",
+            &jtl(600),
+            &[
+                ("project", "check<out"),
+                ("scenario", "peak"),
+                ("release_version", "1.4.3"),
+                ("environment", "perf-lab"),
+                ("ci_build_url", "https://ci.example/7"),
+                ("tags", r#"{"nightly":"yes"}"#),
+            ],
+        )
+        .await
+        .json();
+    let id = up["report_id"].as_str().unwrap().to_string();
+    h.finish(up["job_id"].as_str().unwrap()).await;
+
+    let page = h.get(&format!("/reports/{id}")).await.text();
+    for needle in
+        ["check&lt;out", "peak", "1.4.3", "perf-lab", "nightly", "https:&#x2f;&#x2f;ci.example&#x2f;7"]
+    {
+        assert!(page.contains(needle), "report page lacks {needle}");
+    }
+    assert!(page.contains(&format!("hx-patch=\"/api/reports/{id}/metadata\"")));
+
+    let list = h.get("/reports?environment=perf-lab").await.text();
+    for needle in ["Project / scenario", "Release / env", "check&lt;out", "1.4.3", "perf-lab"] {
+        assert!(list.contains(needle), "list lacks {needle}");
+    }
+    assert!(list.contains("environment=perf-lab&sort=name"), "sort links keep the filters: {list}");
+
+    let hx = |body: &str| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/reports/{id}/metadata"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("HX-Request", "true")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let ok = h
+        .send(hx("project=check%3Cout&release_version=2.0.0&scenario=&tags=%7B%22nightly%22%3A%22yes%22%7D"))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert!(ok.text().starts_with("<div id=\"run-meta\""), "{}", ok.text());
+    assert!(ok.text().contains("2.0.0") && ok.text().contains("Saved"));
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!(m["field_sources"]["release_version"], "manual");
+    assert_eq!(m["field_sources"]["project"], "flag", "unchanged form fields keep their source");
+    assert_eq!(m["field_sources"]["tags"], "flag");
+    assert_eq!(m["scenario"], Value::Null);
+
+    let bad = h.send(hx("tags=oops")).await;
+    assert_eq!(bad.status, StatusCode::OK, "htmx needs a 200 to swap: {}", bad.text());
+    assert!(bad.text().contains("invalid tags") && bad.text().contains("oops"), "{}", bad.text());
+}

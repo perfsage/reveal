@@ -13,12 +13,15 @@
   </div>
 </div>
 <form class="card filter-bar" method="get" action="/reports"
-      hx-get="/reports" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true" hx-trigger="submit, input changed delay:250ms from:#report-search, change from:#report-status">
+      hx-get="/reports" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true" hx-trigger="submit, input changed delay:250ms from:#report-search, change from:#report-status, input delay:250ms from:.meta-filter">
   <input type="search" id="report-search" name="q" value="{{ q }}" placeholder="Search by name or file…" aria-label="Search reports">
   <select name="status" id="report-status" aria-label="Filter by status">
     <option value="">All statuses</option>
     {% for s in ["ready", "processing", "pending", "failed"] %}<option value="{{ s }}"{% if status == s %} selected{% endif %}>{{ s | capitalize }}</option>{% endfor %}
   </select>
+  <input type="search" class="meta-filter" name="project" value="{{ project }}" placeholder="Project" aria-label="Filter by project">
+  <input type="search" class="meta-filter" name="scenario" value="{{ scenario }}" placeholder="Scenario" aria-label="Filter by scenario">
+  <input type="search" class="meta-filter" name="environment" value="{{ environment }}" placeholder="Environment" aria-label="Filter by environment">
   <input type="hidden" name="sort" value="{{ sort }}"><input type="hidden" name="order" value="{{ order }}">
   <button class="btn btn-outline" type="submit">Search</button>
 </form>

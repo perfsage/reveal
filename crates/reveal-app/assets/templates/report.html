@@ -31,6 +31,8 @@
     </div>
   </div>
 
+  {% with report_id = report.id, saved = run.saved, form = run.form, error = none, message = none %}{% include "partials/run_meta.html" %}{% endwith %}
+
 {% if ready %}
   <script type="application/json" id="report-data">{{ report | tojson }}</script>
 

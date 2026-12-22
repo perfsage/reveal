@@ -1,0 +1,26 @@
+<div id="run-meta" class="run-meta">
+  <div class="meta-row">
+    {% if form.project %}<span class="chip">Project: {{ form.project }}</span>{% endif %}
+    {% if form.scenario %}<span class="chip">Scenario: {{ form.scenario }}</span>{% endif %}
+    {% if form.release_version %}<span class="chip">Release: {{ form.release_version }}</span>{% endif %}
+    {% if form.environment %}<span class="chip">Env: {{ form.environment }}</span>{% endif %}
+    {% if saved.git_sha %}<span class="chip mono" title="{{ saved.git_sha }}">{{ saved.git_sha[:12] }}</span>{% endif %}
+    {% if saved.branch %}<span class="chip">Branch: {{ saved.branch }}</span>{% endif %}
+    {% if saved.ci_build_url %}<a class="chip" href="{{ saved.ci_build_url }}" target="_blank" rel="noopener noreferrer">CI build{% if saved.ci_provider %} ({{ saved.ci_provider }}){% endif %}</a>{% endif %}
+    {% for key, value in saved.tags | items %}<span class="chip">{{ key }}={{ value }}</span>{% endfor %}
+  </div>
+  {% if message %}<div class="alert alert-success">{{ message }}</div>{% endif %}
+  {% if error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
+  <details{% if error %} open{% endif %}>
+    <summary class="muted small">Edit run details</summary>
+    <form class="card run-meta-form" hx-patch="/api/reports/{{ report_id }}/metadata" hx-target="#run-meta" hx-swap="outerHTML" hx-disabled-elt="find button[type=submit]">
+      <div class="form-grid four">
+        {% for key, label in [("project", "Project"), ("scenario", "Scenario"), ("release_version", "Release"), ("environment", "Environment"), ("run_id", "Run ID"), ("git_sha", "Git SHA"), ("branch", "Branch"), ("ci_provider", "CI provider"), ("ci_build_url", "CI build URL"), ("testbed_fingerprint", "Testbed fingerprint")] %}
+        <label>{{ label }}<input type="text" name="{{ key }}" value="{{ form[key] | default('', true) }}"></label>
+        {% endfor %}
+        <label>Tags (JSON object)<input type="text" name="tags" class="mono" value="{{ form.tags }}" placeholder='{"nightly": "yes"}'></label>
+      </div>
+      <button class="btn btn-primary btn-sm" type="submit">Save run details</button>
+    </form>
+  </details>
+</div>

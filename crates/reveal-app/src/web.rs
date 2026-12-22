@@ -12,9 +12,11 @@ use axum::Router;
 use axum_extra::extract::Query;
 use minijinja::Environment;
 use reveal_engine::model::FormatKind;
+use reveal_engine::run::RunMetadata;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 #[derive(Embed)]
@@ -119,6 +121,41 @@ fn page(template: &str, ctx: Value) -> AppResult<Html<String>> {
     render(template, ctx).map(Html)
 }
 
+/// `saved` is what is stored; `form` is what the edit form shows.
+fn run_view(m: &RunMetadata) -> AppResult<Value> {
+    let saved =
+        serde_json::to_value(m).map_err(|e| AppError::Internal(format!("serialising run metadata: {e}")))?;
+    let mut form = saved.clone();
+    form["tags"] = json!(if m.tags.is_empty() { String::new() } else { saved["tags"].to_string() });
+    Ok(json!({"saved": saved, "form": form}))
+}
+
+/// The run metadata panel after an edit: the stored values, or the rejected submission.
+pub fn run_meta_fragment(
+    report_id: &str,
+    stored: &RunMetadata,
+    rejected: Option<(&HashMap<String, String>, &str)>,
+) -> AppResult<Html<String>> {
+    let mut view = run_view(stored)?;
+    let mut error = None;
+    if let Some((submitted, reason)) = rejected {
+        for (k, v) in submitted {
+            view["form"][k] = json!(v);
+        }
+        error = Some(reason);
+    }
+    page(
+        "partials/run_meta.html",
+        json!({
+            "report_id": report_id,
+            "saved": view["saved"],
+            "form": view["form"],
+            "error": error,
+            "message": error.is_none().then_some("Saved run details."),
+        }),
+    )
+}
+
 /// The progress card (live via SSE) for a job.
 pub fn progress_fragment(job_id: &str, report_id: &str) -> AppResult<Html<String>> {
     page("partials/progress.html", json!({"job_id": job_id, "report_id": report_id}))
@@ -175,20 +212,31 @@ async fn reports_page(
         st.db.count_by_status().await?.into_iter().map(|(s, n)| (s.to_lowercase(), json!(n))).collect();
     let items: Vec<Value> = rows.iter().map(api::report_json).collect();
     let any_active = rows.iter().any(|r| matches!(r.status.as_str(), "PENDING" | "PROCESSING"));
-    let ctx = json!({
+    let filters = [
+        ("q", p.q.clone().unwrap_or_default()),
+        ("status", p.status.clone().unwrap_or_default()),
+        ("project", p.project.clone().unwrap_or_default()),
+        ("scenario", p.scenario.clone().unwrap_or_default()),
+        ("environment", p.environment.clone().unwrap_or_default()),
+    ];
+    let filter_qs = serde_urlencoded::to_string(&filters)
+        .map_err(|e| AppError::Internal(format!("encoding report filters {filters:?}: {e}")))?;
+    let mut ctx = json!({
         "active": "reports",
         "items": items,
         "total": total,
         "page": page_no,
         "per_page": per_page,
         "pages": ((total + per_page - 1) / per_page).max(1),
-        "q": p.q.clone().unwrap_or_default(),
-        "status": p.status.clone().unwrap_or_default(),
+        "filter_qs": filter_qs,
         "sort": p.sort.clone().unwrap_or_else(|| "created_at".into()),
         "order": p.order.clone().unwrap_or_else(|| "desc".into()),
         "counts": counts,
         "any_active": any_active,
     });
+    for (key, value) in filters {
+        ctx[key] = json!(value);
+    }
     let tpl = if is_htmx(&headers) { "partials/reports_table.html" } else { "reports.html" };
     page(tpl, ctx)
 }
@@ -211,6 +259,7 @@ async fn report_ctx(st: &AppState, id: &str) -> AppResult<Option<Value>> {
     Ok(Some(json!({
         "active": "reports",
         "report": api::report_json(&r),
+        "run": run_view(&r.run_metadata()?)?,
         "ready": r.status == "READY",
         "job": job.as_ref().map(api::job_json),
         "ai_key_configured": ai_key,

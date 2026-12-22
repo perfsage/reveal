@@ -281,3 +281,10 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .toast { background: var(--navy); color: #f6f1e7; padding: 0.7rem 1rem; border-radius: 8px; box-shadow: var(--shadow); max-width: 360px; animation: toast-in 0.2s ease-out; }
 .toast.error { background: var(--bad); color: #fff; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* run metadata */
+.run-meta { margin-bottom: 1.25rem; }
+.run-meta .meta-row { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.4rem; }
+.run-meta summary { cursor: pointer; }
+.run-meta-form { margin-top: 0.6rem; }
+.filter-bar input.meta-filter { flex: 0 1 150px; min-width: 110px; }
