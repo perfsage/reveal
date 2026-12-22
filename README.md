@@ -137,7 +137,7 @@ Full decision tree → [Field Notes #2 — The Reveal Playbook](https://perfsage
 
 See [Try it in 60 seconds](#try-it-in-60-seconds) above.
 
-Image: [`aashu3201/reveal`](https://hub.docker.com/r/aashu3201/reveal) · tags: `latest`, semver (`2.0.0`), `sha-…` · `linux/amd64` and `linux/arm64`
+Image: [`aashu3201/reveal`](https://hub.docker.com/r/aashu3201/reveal) · tags: `latest`, semver (`2.1.0`), `sha-…` · `linux/amd64` and `linux/arm64`
 
 ### Option 2: Docker Compose *(teams / durable config)*
 
@@ -155,13 +155,13 @@ Open **http://localhost:8000** · logs: `docker compose logs -f`
 
 ### Option 3: Single binary
 
-Download `reveal-<version>-<platform>.tar.gz` from [Releases](https://github.com/perfsage/reveal/releases) (Linux and macOS, x86_64 and arm64), then:
+Download `reveal-<version>-<platform>.tar.gz` from [Releases](https://github.com/perfsage/reveal/releases) (Linux and macOS, x86_64 and arm64; `windows-x86_64.zip` for Windows), check it against the `.sha256` next to it, then:
 
 ```bash
 PERFSAGE_SECRET="$(openssl rand -hex 24)" ./reveal serve
 ```
 
-PDF export needs Chrome or Chromium on the machine (found automatically, or set `CHROME_BIN`). Everything else is built in.
+PDF export needs Chrome or Chromium (on Windows also Edge) on the machine (found automatically, or set `CHROME_BIN`). Everything else is built in.
 
 ### Option 4: Build from source
 
@@ -209,7 +209,7 @@ Reports keep their names, SLO overrides and AI insights. See the [CHANGELOG](CHA
 | `REVEAL_INSECURE_NO_AUTH` | `false` | Listen beyond this machine without authentication |
 | `REVEAL_ALLOWED_HOSTS` | unset | Extra `Host` names served while authentication is off or an SSO header is configured (`name` or `name:port`, comma-separated) |
 | `REVEAL_TRUSTED_PROXY` | `false` | Behind a reverse proxy: rate-limit logins by the last `X-Forwarded-For` entry instead of the peer |
-| `CHROME_BIN` | auto-detected | Chrome or Chromium for PDF export |
+| `CHROME_BIN` | auto-detected | Chrome, Chromium or (Windows) Edge for PDF export |
 | `DEBUG` | `false` | Verbose logging |
 
 ---
@@ -269,6 +269,22 @@ A `run_context` document needs `schema` (`perfsage.run-context/1.x`), `run_id` a
 - `GET` / `PATCH /api/reports/{id}/metadata`: read or partially update (`null` clears).
 - `GET /api/reports?project=…&scenario=…&environment=…`: filter the list.
 
+### Baseline
+
+The baseline of a run is the most recent earlier run of the same project, scenario and environment that passed: its CI gate when it was uploaded with one (`reveal analyze --upload` sends it), else the server's SLO check. The report page shows it with the p95, p99, error-rate and throughput deltas and a **Compare with baseline** link; a run without a project, or with no earlier passing run, says why.
+
+- `GET /api/reports/{id}/baseline`: `{criteria, baseline, reason, comparison}` (the comparison has the baseline as A).
+- Upload field `gate`: a JSON object with a boolean `passed` (and anything else you want to keep), shown under `gate` in `GET /api/reports/{id}`.
+
+---
+
+## Share a report
+
+**Share** on a report page creates a read-only link for people without an account: it opens that one report, as the self-contained HTML export, and nothing else. Links expire after 1 hour to 90 days (7 days by default) and can be revoked at any time; the URL is shown once, only a hash of it is stored. Opening a link needs no sign-in, even when authentication is on; creating and revoking needs the `write` scope or the admin session.
+
+- `POST /api/reports/{id}/shares` `{"expires_in_hours": 168}` → `201` with `url` (once), `expires_at`; `GET` lists, `DELETE /api/reports/{id}/shares/{share_id}` revokes.
+- `GET /s/{token}`: the report; `410` once expired or revoked, `404` for an unknown link. Responses are `no-store`, `noindex` and cannot be framed.
+
 ---
 
 ## Architecture
@@ -295,7 +311,74 @@ reveal analyze results.jtl --p90-ms 800 --p99-ms 2500 --error-rate-pct 1 \
        --fail-on-breach --junit slo.xml
 ```
 
-Exit status `2` means an objective was breached; `1` is an error (bad input, unreadable file). `--junit` writes one test case for the whole run and one per label, so CI shows which transactions failed. `--json` prints the full analysis on stdout.
+Exit status `2` means an objective was breached; `1` is an error (bad input, unreadable file). `--junit` writes one test case for the whole run and one per label, so CI shows which transactions failed. `--json` prints the full analysis on stdout, with the verdict under `gate`; `--markdown summary.md` writes a summary for job pages and pull-request comments.
+
+### `perfsage.yaml`
+
+Put the project, scenarios, environments and SLOs next to your test (the PerfSage project file, version 0.1). `reveal analyze` reads `./perfsage.yaml` when it exists (`--config FILE`, `--no-config`):
+
+```yaml
+version: 0.1
+project: checkout
+scenarios:
+  - name: peak
+    load_profile: {declared_model: open, target_rps: 400}
+environments:
+  - name: staging
+    base_url: https://staging.example.com
+    version_probe: {url: https://staging.example.com/version, json_path: $.build.version}
+slos:
+  - {name: checkout-p95, label: "POST /checkout", metric: p95, threshold: 800, comparison: lte, percentile_method: nearest-rank, window: steady-state}
+  - {name: errors, label: "*", metric: error_rate_pct, threshold: 1, comparison: lte}
+integrations:
+  reveal: {url: https://reveal.example.com, token_env: REVEAL_TOKEN}
+```
+
+- **SLOs** become the gate and the JUnit test cases, one per SLO. `metric` is `p50`, `p90`, `p95`, `p99` (with `percentile_method` `nearest-rank` or `linear`), `error_rate_pct`, `throughput_rps` or `apdex`; `window` is `steady-state` (default, warm-up excluded) or `full`. Percentiles are exact unless the steady-state window cuts a bucket, which is said in the result (`sketch (≤0.5 % relative error)`).
+- **Defaults:** `project`, and the scenario or environment when the file defines exactly one. A `--scenario` or `--env` the file does not define is an error.
+- **Version probe:** before the run is recorded, Reveal asks the environment's `version_probe` for the release (10 s timeout, optional bearer token from `token_env`), recorded as `field_sources.release.version: probe`. A failing probe is a warning; `--release` skips it.
+- **Secrets are never in the file:** keys such as `token` or `password`, and credentials in URLs, are refused; name an environment variable instead (`token_env`, `url_env`). Unknown keys are warned about.
+
+Precedence, lowest first: `perfsage.ingest/0` header, CI variables, `perfsage.yaml`, version probe, `--run-context` file, flags.
+
+### Upload to a Reveal server
+
+```bash
+REVEAL_TOKEN=rvl_… reveal analyze results.jtl --reveal-url https://reveal.example.com --markdown summary.md
+```
+
+`--reveal-url` (or `--upload` with `integrations.reveal.url`) sends the file with a PerfSage Run Context document (run id, project, scenario, release, environment, CI, the system under test and load profile from `perfsage.yaml`, the run window) and the gate, waits for the server, and prints the report URL and the server's baseline. The token, with the `ingest` scope, comes from `REVEAL_TOKEN` or the variable `token_env` names. `--baseline earlier.rvl` compares with a local bundle instead; `--fail-on-regression` exits `3` when an overall metric regressed (a breach, `2`, wins).
+
+### GitHub Actions
+
+```yaml
+permissions:
+  pull-requests: write   # for the comment
+steps:
+  - uses: perfsage/reveal@v2.1.0
+    with:
+      results: results/run.jtl
+      reveal-url: https://reveal.example.com      # optional
+      reveal-token: ${{ secrets.REVEAL_TOKEN }}   # optional
+```
+
+The action downloads the release binary for the runner (Linux, macOS, Windows), checks its sha256, runs `reveal analyze` with `./perfsage.yaml`, writes the job summary, keeps one pull-request comment up to date with the verdict and the delta against the baseline, and fails on a breach. Inputs: `config`, `baseline`, `upload`, `fail-on-breach` (default `true`), `fail-on-regression`, `comment`, `args`, `version`, `download-url`. Outputs: `verdict` (`passed`, `breached`, `regressed`), `exit-code`, `report-url`, and the paths of `summary`, `json`, `junit` and `bundle`. See [`action.yml`](action.yml).
+
+### GitLab CI
+
+```yaml
+include:
+  - remote: https://raw.githubusercontent.com/perfsage/reveal/v2.1.0/integrations/gitlab/reveal.gitlab-ci.yml
+
+performance:
+  extends: .perfsage-reveal
+  variables:
+    REVEAL_RESULTS: results/run.jtl
+```
+
+Same steps, with a merge-request note (set `REVEAL_GITLAB_TOKEN`, a project access token with the `api` scope), JUnit and a dotenv report (`REVEAL_VERDICT`, `REVEAL_EXIT_CODE`, `REVEAL_REPORT_URL`). Variables are listed in [the template](integrations/gitlab/reveal.gitlab-ci.yml).
+
+### Run metadata from the command line
 
 Record what was tested; `--json` returns it under `run`:
 
@@ -304,7 +387,7 @@ reveal analyze results.jtl --project checkout --scenario peak --release 1.4.3 \
        --env perf-lab --tag nightly=yes --run-context run-context.json --json
 ```
 
-Commit, branch and build URL are picked up from GitHub Actions, GitLab CI and Jenkins (`BRANCH_NAME`, else `GIT_BRANCH`); the run context file overrides them and flags override both. An unusable CI value is skipped with a warning; a bad flag or file is an error. `analyze` does not upload: send the same values with the upload to store them on a server.
+Commit, branch and build URL are picked up from GitHub Actions, GitLab CI and Jenkins (`BRANCH_NAME`, else `GIT_BRANCH`). An unusable CI value is skipped with a warning; a bad flag or file is an error.
 
 Other commands: `reveal token` (API tokens), `reveal gen` (synthetic data in every format), `reveal chart` (chart payloads as JSON), `reveal migrate`.
 
@@ -318,6 +401,7 @@ Other commands: `reveal token` (API tokens), `reveal gen` (synthetic data in eve
 | **k6** | `--out json` and `--out csv` |
 | **Locust** | per-request log ([`integrations/locust/reveal_locust.py`](integrations/locust/reveal_locust.py)) or `--csv` stats history |
 | **Gatling** | `simulation.log` |
+| **PerfSage ingest** | `perfsage.ingest/0` NDJSON records, optionally with a Run Context header ([docs/FORMATS.md](docs/FORMATS.md)) |
 | **Anything else** | any CSV, with a column mapping in the upload form |
 
 `.gz` and `.zst` files are decoded while streaming. Charts that a source cannot support (for example per-request scatter for aggregated Locust data) are listed as unavailable with the reason. Details: [docs/FORMATS.md](docs/FORMATS.md).
@@ -345,12 +429,12 @@ Other commands: `reveal token` (API tokens), `reveal gen` (synthetic data in eve
 |------|---------|
 | [`VERSION`](VERSION) | Current semver, used for Docker tags |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release notes |
-| Git tags | `v2.0.0`, … → GitHub release binaries and Hub tags |
+| Git tags | `v2.1.0`, … → GitHub release binaries and Hub tags |
 
 ```bash
 # Bump VERSION, workspace version in Cargo.toml and CHANGELOG, commit, tag
-git tag v2.0.0 && git push origin main --tags
-# Actions publish release binaries and aashu3201/reveal:2.0.0 + :latest
+git tag v2.1.0 && git push origin main --tags
+# Actions publish release binaries and aashu3201/reveal:2.1.0 + :latest
 ```
 
 ---
@@ -370,8 +454,9 @@ scripts/bench.sh 2GB              # ingest and chart-build timings
 
 | Workflow | Trigger | Action |
 |----------|---------|--------|
-| **rust** | Push & PR | fmt, clippy, tests (Linux and macOS), end-to-end smoke test |
-| **Release** | Tag `v*` | Binaries for Linux and macOS (x86_64, arm64) attached to a GitHub release |
+| **rust** | Push & PR | fmt, clippy, tests (Linux, macOS, Windows), end-to-end smoke test |
+| **action** | Push & PR | The GitHub Action against a local build: pass, breach, tampered checksum, upload with baseline (Linux, macOS, Windows) |
+| **Release** | Tag `v*` | Binaries for Linux and macOS (x86_64, arm64) and Windows (x86_64), with sha256 files, attached to a GitHub release |
 | **Docker Publish** | `main` or tag `v*` | Multi-arch image → Docker Hub + README sync |
 
 Secrets: `DOCKERHUB_USERNAME`, `DOCKERHUB_TOKEN`; see [`docs/GITHUB_SECRETS.md`](docs/GITHUB_SECRETS.md).

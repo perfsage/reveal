@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "reveal-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "ammonia",
  "axum",
@@ -1841,7 +1841,7 @@ dependencies = [
 
 [[package]]
 name = "reveal-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "clap",
  "getrandom 0.2.17",
@@ -1855,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "reveal-engine"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "bincode",
  "crossbeam-channel",

@@ -18,8 +18,16 @@ Version numbers follow [Semantic Versioning](https://semver.org/) and align with
 - **Run metadata:** project, scenario, run id, release, git SHA, environment, testbed fingerprint, CI provider and build URL, branch, tags and a PerfSage Run Context document, accepted by every upload endpoint. `GET|PATCH /api/reports/{id}/metadata`, list filters `project`, `scenario`, `environment`, chips and an edit form on the report page, and new columns in the report list.
 - `reveal analyze --project --scenario --release --env --tag --run-context`, with CI variables captured from GitHub Actions, GitLab CI and Jenkins, reported under `run` in `--json`.
 - **Authentication:** scoped API tokens (`reveal token create|list|revoke`, only the secret's SHA-256 is stored), an admin sign-in form, a trusted SSO proxy header, and an Origin check on browser posts, a `Host` allow-list against DNS rebinding, and a per-address login rate limit (`REVEAL_TRUSTED_PROXY` behind a proxy). `reveal serve --insecure-no-auth`.
+- **Share links:** expiring, revocable read-only links to one report (`/s/{token}`, 1 hour to 90 days), created from the report page or `POST /api/reports/{id}/shares`. They open without signing in, even with authentication on; only a hash of the link is stored.
+- **Baseline:** the last passing run of the same project, scenario and environment (passing its uploaded CI gate, else the server's SLO check), with deltas on the report page, `GET /api/reports/{id}/baseline` and an upload field `gate`.
+- **`perfsage.yaml` 0.1** in `reveal analyze` (`./perfsage.yaml`, `--config`, `--no-config`): SLOs with percentile method and window drive the gate and JUnit; project, scenario and environment defaults; an environment version probe fills the release; secrets only through environment variable names.
+- `reveal analyze --upload` / `--reveal-url`: uploads with a PerfSage Run Context 1.0 document and the gate (token from `REVEAL_TOKEN` or `integrations.reveal.token_env`), then reports the server's baseline. `--baseline FILE.rvl`, `--fail-on-regression` (exit `3`), `--markdown`, `--name`.
+- **`perfsage.ingest/0`** NDJSON records (plain, `.gz`, `.zst`), auto-detected; a Run Context header supplies the run metadata.
+- **GitHub Action** (`uses: perfsage/reveal@v2.1.0`): checksum-verified binary download, gate, job summary, one pull-request comment with the verdict and the baseline delta. **GitLab CI template** with a merge-request note, JUnit and dotenv artifacts.
+- **Windows:** x86_64 release zip, Windows in CI, Chrome and Edge found for PDF export.
 
 ### Changed
+- With `perfsage.yaml` SLOs, `--junit` has one test case per SLO; without them it is unchanged. A breach is printed even without `--fail-on-breach`.
 - Report bundles carry a schema version, so later releases can change the report layout without breaking stored ones.
 - Reading a bundle is size-limited, so a corrupt file fails with an error instead of exhausting memory.
 

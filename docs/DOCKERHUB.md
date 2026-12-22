@@ -43,7 +43,7 @@ Open **http://localhost:8000** → upload a results file → explore charts → 
 | Tag | Description |
 |-----|-------------|
 | `latest` | Latest build from `main` |
-| `2.0.0` | Semver release (see [CHANGELOG](https://github.com/perfsage/reveal/blob/main/CHANGELOG.md)) |
+| `2.1.0` | Semver release (see [CHANGELOG](https://github.com/perfsage/reveal/blob/main/CHANGELOG.md)) |
 | `sha-<commit>` | Immutable build for a specific commit |
 
 ---
@@ -86,7 +86,7 @@ Browser (HTMX + ECharts)
 
 **Supported inputs:** JMeter (CSV and XML, 2.x to 5.6), k6 (JSON and CSV), Locust (per-request log and stats history), Gatling `simulation.log`, and any CSV via column mapping. `.gz` and `.zst` are fine.
 
-**Upgrading from 1.x:** `docker run --rm -v perfsage-reveal-data:/app/data aashu3201/reveal:2.0.0 migrate --data-dir /app/data`
+**Upgrading from 1.x:** `docker run --rm -v perfsage-reveal-data:/app/data aashu3201/reveal:2.1.0 migrate --data-dir /app/data`
 
 ---
 

@@ -39,11 +39,11 @@ impl SloOutcome {
         let target = if self.label == "*" { "all requests".to_string() } else { self.label.clone() };
         let unit = if self.unit.is_empty() { String::new() } else { format!(" {}", self.unit) };
         let value = match self.value {
-            Some(v) => format!("{}{unit}", round_for(self.metric, v)),
-            None => "no value".to_string(),
+            Some(v) => format!("is {}{unit}", round_for(self.metric, v)),
+            None => "has no value".to_string(),
         };
         let mut s = format!(
-            "{}: {} of {target} is {value}, objective {} {}{unit} ({} window, {})",
+            "{}: {} of {target} {value}, objective {} {}{unit} ({} window, {})",
             self.name,
             self.metric.as_str(),
             self.comparison.symbol(),
@@ -321,7 +321,7 @@ mod tests {
         assert!(!out[0].passed);
         assert_eq!(out[0].value, None);
         assert!(out[0].note.as_deref().unwrap().contains("\"nope\" does not occur"), "{:?}", out[0].note);
-        assert!(out[0].describe().contains("no value"), "{}", out[0].describe());
+        assert!(out[0].describe().contains("has no value"), "{}", out[0].describe());
     }
 
     #[test]
