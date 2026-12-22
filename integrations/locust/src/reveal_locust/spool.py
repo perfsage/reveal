@@ -168,6 +168,9 @@ class FrameSpool:
             self._manifest["finish_requested"] = requested
             self._save()
 
+    def holds_lock(self) -> bool:
+        return self._lock_file is not None
+
     def acquire_lock(self) -> bool:
         """Takes the spool's exclusive lock; ``False`` when another process (or handle) holds it."""
         if self._lock_file is not None:

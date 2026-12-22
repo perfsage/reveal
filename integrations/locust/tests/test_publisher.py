@@ -307,3 +307,13 @@ def test_the_spool_is_locked_while_publishing(fake: FakeReveal, tmp_path: Path) 
     other = FrameSpool.open(result.spool_dir)
     assert other.acquire_lock()
     other.release_lock()
+
+
+def test_a_lock_taken_by_the_caller_is_left_to_the_caller(fake: FakeReveal, tmp_path: Path) -> None:
+    spool = FrameSpool.create(tmp_path, fake.url, RUN, "0", owner=True)
+    assert spool.acquire_lock()
+    pub = LivePublisher(RevealClient(fake.url, None), spool, FAST, on_abort=print)
+    pub.start()
+    pub.finish(timeout_s=5, finish_run=False)
+    assert not FrameSpool.open(spool.dir).acquire_lock()
+    spool.release_lock()

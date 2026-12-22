@@ -295,10 +295,11 @@ def test_sigterm_with_reveal_down_exits_2_and_keeps_the_spool(tmp_path: Path, ta
     lf = tmp_path / "locustfile.py"
     lf.write_text(LOCUSTFILE)
     spool = tmp_path / "spool"
+    out = tmp_path / "results.ndjson"
     proc = subprocess.Popen(
         [LOCUST, "-f", str(lf), "--headless", "-H", target, "-u", "2", "-r", "2", "-t", "60s",
          "--exit-code-on-error", "0", "--reveal-url", f"http://127.0.0.1:{free_port()}",
-         "--reveal-spool-dir", str(spool), "--reveal-drain-timeout", "1"],
+         "--reveal-spool-dir", str(spool), "--reveal-drain-timeout", "3", "--reveal-ingest-out", str(out)],
         cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )  # fmt: skip
     time.sleep(4)
@@ -307,6 +308,10 @@ def test_sigterm_with_reveal_down_exits_2_and_keeps_the_spool(tmp_path: Path, ta
     assert proc.returncode == 2, log
     assert "was not finished" in log
     assert list(spool.rglob("frame-*.ndjson.gz"))
+    # every request Locust counted is in the results file: users stop before the drain. The last
+    # "Aggregated" line is Locust's final percentile table, whose last column is the request count.
+    (aggregated,) = [ln.split() for ln in log.splitlines() if ln.strip().startswith("Aggregated")][-1:]
+    assert len(read_ndjson(out)) - 1 == int(aggregated[-1])
 
 
 def test_a_run_id_reveal_already_has_fails_the_test(tmp_path: Path, target: str, fake: FakeReveal) -> None:

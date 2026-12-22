@@ -125,6 +125,18 @@ def test_a_spool_in_use_is_skipped(fake: FakeReveal, tmp_path: Path, capsys: pyt
     assert fake.state.frames == [] and s.dir.exists()
 
 
+def test_an_unwritable_spool_is_reported_not_raised(fake: FakeReveal, tmp_path: Path,
+                                                    capsys: pytest.CaptureFixture[str]) -> None:  # fmt: skip
+    s = FrameSpool.create(tmp_path, fake.url, RUN, "0", owner=True)
+    s.write(0, frame(1))
+    s.dir.chmod(0o500)
+    try:
+        assert main(["replay", str(tmp_path), "--reveal-token", "tok", "--timeout", "10"]) == 1
+    finally:
+        s.dir.chmod(0o700)
+    assert "Run 01REPLAY:" in capsys.readouterr().err
+
+
 def test_unreachable_reveal_keeps_spools_and_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     s = FrameSpool.create(tmp_path, "http://127.0.0.1:9", RUN, "0", owner=True)
     s.write(0, frame(1))

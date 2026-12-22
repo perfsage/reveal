@@ -456,6 +456,10 @@ class RevealLocust:
             return
         if not self.config.active:
             return
+        with self._stop_lock:  # the previous test's stop may still be collecting worker reports
+            self._start_run()
+
+    def _start_run(self) -> None:
         run_id, ctx = self._mint()
         run = _Run(run_id=run_id, run_context=ctx, config=self.config,
                    producer=LOCAL_PRODUCER if self.role == "local" else None)  # fmt: skip
@@ -548,7 +552,9 @@ class RevealLocust:
 
     def on_quitting(self, environment: Environment, **_: Any) -> None:
         """Locust reads its exit code right after ``quitting`` and fires ``test_stop`` only later, so a test
-        that is still running (Ctrl-C, SIGTERM) is stopped and drained here."""
+        that is still running (Ctrl-C, SIGTERM) is stopped here: users first, then the drain."""
+        if self._run is not None:
+            self.runner.stop()  # stops the users and fires test_stop, which drains
         if self.role == "worker":
             self._finish_worker()
             for t in list(self._drains.values()):
@@ -789,7 +795,17 @@ class RevealLocust:
 
     def _drain_worker(self, run: _Run) -> None:
         payload: dict[str, Any] = {"run_id": run.run_id, "producer": run.producer, "drained": True, "error": None,
-                                   "records": 0, "frames": 0, "dropped": run.dropped_before_run}  # fmt: skip
+                                   "records": 0, "frames": 0, "dropped": run.dropped_before_run,
+                                   "summary": []}  # fmt: skip
+        try:
+            self._drain_worker_into(run, payload)
+        except Exception as e:
+            payload.update(drained=False, error=f"finishing run {run.run_id} on worker {run.producer} failed: "
+                                                f"{type(e).__name__}: {e}")  # fmt: skip
+            logger.error("reveal-locust: %s", payload["error"])
+        self._done_payloads[run.run_id] = payload
+
+    def _drain_worker_into(self, run: _Run, payload: dict[str, Any]) -> None:
         if run.publisher is not None:
             result = run.publisher.finish(run.config.drain_timeout_s)
             self.last_result = result
@@ -807,7 +823,6 @@ class RevealLocust:
             run.writer.close()
             logger.info("reveal-locust: wrote %d records to %s", run.writer.records, run.writer.path)
         payload["summary"] = [s.to_json() for s in run.rollup.summary()]
-        self._done_payloads[run.run_id] = payload
 
     def _on_flush(self, environment: Environment, msg: Any, **_: Any) -> None:
         run_id = str((msg.data or {}).get("run_id"))

@@ -150,6 +150,7 @@ class LivePublisher:
         self._acked_for_live = 0
         self._live_shared = False
         self._outage_logged_at: float | None = None
+        self._owns_lock = False
         self._done = threading.Event()
         self._result: PublishResult | None = None
         self._sealer: threading.Thread | None = None
@@ -159,6 +160,7 @@ class LivePublisher:
     def start(self) -> None:
         if self._sender is not None:
             raise RuntimeError(f"LivePublisher for {self.spool.dir} was already started")
+        self._owns_lock = not self.spool.holds_lock()
         if not self.spool.acquire_lock():
             raise RuntimeError(f"Spool {self.spool.dir} is in use by another process (its lock file is held)")
         self._sealer = threading.Thread(target=self._run_sealer, name="reveal-locust-seal", daemon=True)
@@ -426,7 +428,8 @@ class LivePublisher:
             self._signal()
             if sender is not None:
                 sender.join(2.0)
-            self.spool.release_lock()
+            if self._owns_lock and (sender is None or not sender.is_alive()):
+                self.spool.release_lock()  # a sender still in a request keeps it until the process exits
             error = None
             if not drained:
                 error = self._fatal or (

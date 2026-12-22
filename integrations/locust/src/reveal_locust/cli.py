@@ -85,7 +85,12 @@ def _replay(paths: list[Path], url: str | None, token: str | None, timeout_s: fl
             print(f"Spool {p}: skipped: {e}", file=sys.stderr)
             failures += 1
     for run_id, run_spools in sorted(by_run.items()):
-        if not _replay_run(run_id, run_spools, url, token, timeout_s, force_finish):
+        try:
+            done = _replay_run(run_id, run_spools, url, token, timeout_s, force_finish)
+        except OSError as e:
+            print(f"Run {run_id}: not delivered, spool I/O failed: {e}", file=sys.stderr)
+            done = False
+        if not done:
             failures += 1
     return 1 if failures else 0
 

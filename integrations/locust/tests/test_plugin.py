@@ -229,3 +229,37 @@ def test_signalpilot_end_is_when_the_load_stopped_not_after_the_drain(tmp_path: 
         assert env.process_exit_code == 2
     finally:
         fake.stop()
+
+
+def test_quitting_stops_the_users_before_draining(tmp_path: Path) -> None:
+    env, cfg = local_env(["--reveal-url", "http://127.0.0.1:9", "--reveal-drain-timeout", "0.5",
+                          "--reveal-spool-dir", str(tmp_path / "spool")])  # fmt: skip
+    plugin = RevealLocust(env, cfg)
+    env.events.test_start.fire(environment=env)
+    order: list[str] = []
+
+    def stop() -> None:
+        order.append(f"stop (run active: {plugin._run is not None})")
+        env.events.test_stop.fire(environment=env)
+
+    env.runner.stop = stop  # type: ignore[method-assign, union-attr]
+    env.events.quitting.fire(environment=env)
+    assert order == ["stop (run active: True)"]
+    assert env.process_exit_code == 2
+
+
+def test_a_failed_worker_drain_is_reported_as_not_delivered(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reveal_locust.plugin import _Run
+
+    env, _ = local_env([])
+    plugin = RevealLocust(env, Config())
+    run = _Run(run_id="01W", run_context={}, config=Config(), producer="w1")
+
+    def broken_summary() -> list[object]:
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(run.rollup, "summary", broken_summary)
+    plugin._drain_worker(run)
+    payload = plugin._done_payloads["01W"]
+    assert payload["drained"] is False
+    assert "No space left on device" in payload["error"]
