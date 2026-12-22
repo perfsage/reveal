@@ -115,5 +115,5 @@ runs:
         INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
         INPUT_COMMENT: ${{ inputs.comment }}
         INPUT_ARGS: ${{ inputs.args }}
-        GH_TOKEN: ${{ inputs.github-token }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: bash "$GITHUB_ACTION_PATH/integrations/github/run.sh"

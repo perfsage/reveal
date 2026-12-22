@@ -4,13 +4,24 @@
 #
 # Environment (set by action.yml from its inputs):
 #   REVEAL_BIN, INPUT_RESULTS, INPUT_CONFIG, INPUT_BASELINE, INPUT_REVEAL_URL, INPUT_REVEAL_TOKEN,
-#   INPUT_UPLOAD, INPUT_FAIL_ON_BREACH, INPUT_FAIL_ON_REGRESSION, INPUT_COMMENT, INPUT_ARGS, GH_TOKEN
+#   INPUT_UPLOAD, INPUT_FAIL_ON_BREACH, INPUT_FAIL_ON_REGRESSION, INPUT_COMMENT, INPUT_ARGS,
+#   INPUT_GITHUB_TOKEN (only gh gets it; reveal runs without any GitHub credential)
 set -euo pipefail
 
 MARKER='<!-- perfsage-reveal -->'
+# Whose comment is ours when the token cannot read its own user (the job's GITHUB_TOKEN).
+BOT_LOGIN='github-actions[bot]'
+gh_token="${INPUT_GITHUB_TOKEN:-${GH_TOKEN:-}}"
 
+# Prints a workflow command; the message is escaped so it cannot end the line or start another.
+annotate() { # level title message
+  local msg="${3//%/%25}"
+  msg="${msg//$'\r'/%0D}"
+  msg="${msg//$'\n'/%0A}"
+  echo "::$1 title=$2::$msg"
+}
 fail() {
-  echo "::error title=PerfSage Reveal::$*" >&2
+  annotate error "PerfSage Reveal" "$*" >&2
   exit 1
 }
 flag() { # input-name value -> 0 for true, 1 for false
@@ -54,7 +65,7 @@ fi
 
 echo "reveal ${args[*]}"
 set +e
-"$bin" "${args[@]}" >"$json"
+env -u GH_TOKEN -u GITHUB_TOKEN -u INPUT_GITHUB_TOKEN "$bin" "${args[@]}" >"$json"
 code=$?
 set -e
 case "$code" in
@@ -66,10 +77,11 @@ passed="$(jq -r '.gate.passed' "$json")"
 regressed="$(jq -r '(.baseline.comparison.summary.regressions // 0) > 0' "$json")"
 if [ "$passed" != true ]; then
   verdict=breached
-  jq -r '.gate.breaches[]' "$json" | while IFS= read -r line; do echo "::error title=SLO breached::$line"; done
+  jq -j '.gate.breaches[] | ., "\u0000"' "$json" |
+    while IFS= read -r -d '' line; do annotate error "SLO breached" "$line"; done
 elif [ "$regressed" = true ]; then
   verdict=regressed
-  echo "::warning title=PerfSage Reveal::regressed against the baseline $(jq -r '.baseline.name' "$json")"
+  annotate warning "PerfSage Reveal" "regressed against the baseline $(jq -r '.baseline.name' "$json")"
 else
   verdict=passed
 fi
@@ -88,26 +100,29 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
   } >>"$GITHUB_OUTPUT"
 fi
 
+gh_() { GH_TOKEN="$gh_token" gh "$@"; }
 comment() {
-  local pr="$1" repo="$GITHUB_REPOSITORY" found id
+  local pr="$1" repo="$GITHUB_REPOSITORY" me found id
   command -v gh >/dev/null || {
-    echo "::warning title=PerfSage Reveal::gh is not installed, so the pull-request comment was not posted"
+    annotate warning "PerfSage Reveal" "gh is not installed, so the pull-request comment was not posted"
     return 0
   }
-  if ! found="$(gh api --paginate "repos/$repo/issues/$pr/comments" \
-    --jq ".[] | select(.body | startswith(\"$MARKER\")) | .id")"; then
-    echo "::warning title=PerfSage Reveal::could not list the comments of pull request #$pr in $repo; the token needs pull-requests: write (forked pull requests only get a read-only token)"
+  # Only a comment this token wrote is ours: anyone can post one that starts with the marker.
+  me="$(gh_ api user --jq .login 2>/dev/null)" || me="$BOT_LOGIN"
+  if ! found="$(gh_ api --paginate "repos/$repo/issues/$pr/comments" \
+    --jq ".[] | select(.user.login == \"$me\" and (.body | startswith(\"$MARKER\"))) | .id")"; then
+    annotate warning "PerfSage Reveal" "could not list the comments of pull request #$pr in $repo; the token needs pull-requests: write (forked pull requests only get a read-only token)"
     return 0
   fi
   id="${found%%$'\n'*}"
   if [ -n "$id" ]; then
-    gh api -X PATCH "repos/$repo/issues/comments/$id" -F "body=@$md" >/dev/null &&
+    gh_ api -X PATCH "repos/$repo/issues/comments/$id" -F "body=@$md" >/dev/null &&
       echo "updated the comment on pull request #$pr" && return 0
   else
-    gh api -X POST "repos/$repo/issues/$pr/comments" -F "body=@$md" >/dev/null &&
+    gh_ api -X POST "repos/$repo/issues/$pr/comments" -F "body=@$md" >/dev/null &&
       echo "commented on pull request #$pr" && return 0
   fi
-  echo "::warning title=PerfSage Reveal::could not write the comment on pull request #$pr in $repo; the token needs pull-requests: write"
+  annotate warning "PerfSage Reveal" "could not write the comment on pull request #$pr in $repo; the token needs pull-requests: write"
 }
 if [ "$want_comment" = true ] && [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
   pr="$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH")"

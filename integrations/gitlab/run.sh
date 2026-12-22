@@ -5,7 +5,8 @@
 # Environment (variables of the .perfsage-reveal job):
 #   REVEAL_BIN, REVEAL_RESULTS, REVEAL_CONFIG, REVEAL_BASELINE, REVEAL_URL, REVEAL_UPLOAD,
 #   REVEAL_FAIL_ON_BREACH, REVEAL_FAIL_ON_REGRESSION, REVEAL_MR_COMMENT, REVEAL_GITLAB_TOKEN,
-#   REVEAL_ARGS, REVEAL_OUT; REVEAL_TOKEN is read by reveal itself.
+#   REVEAL_ARGS, REVEAL_OUT; REVEAL_TOKEN is read by reveal itself. reveal runs without the GitLab
+#   token and the job's CI credentials.
 set -euo pipefail
 
 MARKER='<!-- perfsage-reveal -->'
@@ -53,7 +54,8 @@ fi
 
 echo "reveal ${args[*]}"
 set +e
-"$bin" "${args[@]}" >"$json"
+env -u REVEAL_GITLAB_TOKEN -u CI_JOB_TOKEN -u CI_JOB_JWT -u CI_JOB_JWT_V1 -u CI_JOB_JWT_V2 -u GH_TOKEN -u GITHUB_TOKEN \
+  "$bin" "${args[@]}" >"$json"
 code=$?
 set -e
 case "$code" in
@@ -82,11 +84,17 @@ api() { # method path [curl args...]
   curl -fsS -X "$method" -H "PRIVATE-TOKEN: $REVEAL_GITLAB_TOKEN" "$@" "$CI_API_V4_URL/projects/$CI_PROJECT_ID/$path"
 }
 note() {
-  local iid="${CI_MERGE_REQUEST_IID:-}" page notes id=""
+  local iid="${CI_MERGE_REQUEST_IID:-}" me page notes id=""
+  # Only a note this token wrote is ours: anyone can post one that starts with the marker.
+  me="$(curl -fsS -H "PRIVATE-TOKEN: $REVEAL_GITLAB_TOKEN" "$CI_API_V4_URL/user" | jq -er '.id')" || {
+    echo "PerfSage Reveal: could not read the user of REVEAL_GITLAB_TOKEN (GET /user); no note posted" >&2
+    return 0
+  }
   if [ -z "$iid" ]; then
     [ -n "${CI_COMMIT_REF_NAME:-}" ] || return 0
+    # A fork's merge request can come from a branch with the same name.
     iid="$(api GET "merge_requests?state=opened" -G --data-urlencode "source_branch=$CI_COMMIT_REF_NAME" |
-      jq -r '.[0].iid // empty')" || {
+      jq -r --arg p "$CI_PROJECT_ID" '[.[] | select((.source_project_id | tostring) == $p)][0].iid // empty')" || {
       echo "PerfSage Reveal: could not look up the merge request of branch ${CI_COMMIT_REF_NAME:-}; no note posted" >&2
       return 0
     }
@@ -98,7 +106,8 @@ note() {
       return 0
     }
     [ "$(jq 'length' <<<"$notes")" -gt 0 ] || break
-    id="$(jq -r --arg m "$MARKER" '[.[] | select(.body | startswith($m))][0].id // empty' <<<"$notes")"
+    id="$(jq -r --arg m "$MARKER" --argjson me "$me" \
+      '[.[] | select(.author.id == $me and (.body | startswith($m)))][0].id // empty' <<<"$notes")"
     [ -z "$id" ] || break
   done
   if [ -n "$id" ]; then

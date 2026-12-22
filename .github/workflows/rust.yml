@@ -36,3 +36,4 @@ jobs:
       - run: cargo build --release --locked -p reveal-cli
       - run: scripts/check-binary.sh
       - run: scripts/smoke.sh
+      - run: scripts/test-integrations.sh
