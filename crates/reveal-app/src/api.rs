@@ -186,7 +186,17 @@ pub fn list_query(p: &ListParams) -> AppResult<(ListQuery, i64, i64)> {
     let per_page = p.per_page.unwrap_or(25).clamp(1, 200);
     let search = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     Ok((
-        ListQuery { search, status, sort, descending, offset: (page - 1) * per_page, limit: per_page },
+        ListQuery {
+            search,
+            status,
+            project: None,
+            scenario: None,
+            environment: None,
+            sort,
+            descending,
+            offset: (page - 1) * per_page,
+            limit: per_page,
+        },
         page,
         per_page,
     ))
