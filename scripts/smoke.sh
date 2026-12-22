@@ -80,6 +80,49 @@ curl -fs -X PATCH -H 'content-type: application/json' -d '{"release_version":"9.
   || fail "metadata PATCH failed"
 [ "$(curl -fs "$BASE/api/reports/$A/metadata" | json "d['release_version']")" = 9.9 ] || fail "metadata was not stored"
 
+# perfsage.ingest/0 records are detected and analysed.
+"$BIN" gen --format perfsage-ingest --rows 3000 -o "$WORK/run.ndjson" 2>/dev/null
+I="$(upload "$WORK/run.ndjson" smoke-ingest)"
+curl -fs "$BASE/api/reports/$I/analysis" | json "d['verdict']" >/dev/null || fail "perfsage.ingest report analysis failed"
+
+# reveal analyze with perfsage.yaml uploads with a Run Context and the gate; the next run gets a baseline.
+mkdir "$WORK/proj"
+cat >"$WORK/proj/perfsage.yaml" <<YAML
+version: 0.1
+project: smoke
+scenarios:
+  - name: peak
+environments:
+  - name: lab
+slos:
+  - {name: errors, label: "*", metric: error_rate_pct, threshold: 50, comparison: lte}
+  - {name: p95, label: "*", metric: p95, threshold: 600000, comparison: lte, percentile_method: nearest-rank}
+YAML
+(cd "$WORK/proj" && "$BIN" analyze "$WORK/a.jtl" -o "$WORK/proj/1.rvl" --reveal-url "$BASE" --json >"$WORK/up1.json" 2>"$WORK/up1.log") \
+  || { cat "$WORK/up1.log" >&2; fail "analyze --reveal-url (first run) failed"; }
+(cd "$WORK/proj" && "$BIN" analyze "$WORK/b.jtl" -o "$WORK/proj/2.rvl" --reveal-url "$BASE" --json --markdown "$WORK/up2.md" >"$WORK/up2.json" 2>"$WORK/up2.log") \
+  || { cat "$WORK/up2.log" >&2; fail "analyze --reveal-url (second run) failed"; }
+U1="$(json "d['upload']['report_id']" <"$WORK/up1.json")"
+U2="$(json "d['upload']['report_id']" <"$WORK/up2.json")"
+[ "$(json "d['upload']['baseline']['id']" <"$WORK/up2.json")" = "$U1" ] || fail "the second upload did not get the first as its baseline"
+[ "$(curl -fs "$BASE/api/reports/$U2/baseline" | json "d['baseline']['id']")" = "$U1" ] || fail "GET baseline does not name the first run"
+[ "$(curl -fs "$BASE/api/reports/$U2" | json "d['gate']['source']")" = perfsage.yaml ] || fail "the uploaded gate was not stored"
+[ "$(curl -fs "$BASE/api/reports/$U2/metadata" | json "json.loads(d['run_context_json'])['schema']")" = perfsage.run-context/1.0 ] \
+  || fail "the Run Context was not stored"
+grep -qF "$BASE/compare?a=$U1&b=$U2" "$WORK/up2.md" || fail "the Markdown summary does not link the comparison"
+body_has "$BASE/reports/$U2/baseline" "Compare with baseline" || fail "the report page has no baseline card"
+
+# Share links: read-only, expiring, revocable.
+share="$(curl -fs -H 'content-type: application/json' -d '{"expires_in_hours":1}' "$BASE/api/reports/$A/shares")" \
+  || fail "creating a share link failed"
+SHARE_PATH="$(echo "$share" | json "d['path']")"
+SHARE_ID="$(echo "$share" | json "d['id']")"
+headers="$(curl -fs -D - -o "$WORK/shared.html" "$BASE$SHARE_PATH")" || fail "the share link does not open"
+grep -qF 'class="export-footer"' "$WORK/shared.html" || fail "the share link does not serve the report"
+grep -qi '^cache-control: no-store' <<<"$headers" || fail "the shared page may be cached"
+curl -fs -X DELETE "$BASE/api/reports/$A/shares/$SHARE_ID" >/dev/null || fail "revoking the share link failed"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE$SHARE_PATH")" = 410 ] || fail "a revoked share link still opens"
+
 # A second server with authentication: refusal, password login and token scopes.
 AUTH_PORT=$((PORT + 1))
 AUTH="http://127.0.0.1:${AUTH_PORT}"
@@ -109,4 +152,21 @@ status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 [ "$(status -c "$WORK/jar" -d password=smoke-pass "$AUTH/login")" = 303 ] || fail "password login failed"
 [ "$(status -b "$WORK/jar" "$AUTH/reports")" = 200 ] || fail "session cookie does not open the UI"
 
-echo "smoke: OK (3 uploads, analysis, charts, pages, compare, exports, metadata, auth)"
+# With authentication on, uploads need the token and share links open without one.
+WRITE="$("$BIN" token create --name smoke-write --scope write --database "$AUTH_DB" 2>/dev/null)"
+if "$BIN" analyze "$WORK/a.jtl" -o "$WORK/anon.rvl" --reveal-url "$AUTH" --project smoke >/dev/null 2>"$WORK/anon.log"; then
+  fail "analyze uploaded without a token"
+fi
+grep -qF REVEAL_TOKEN "$WORK/anon.log" || fail "the refused upload does not name REVEAL_TOKEN"
+REVEAL_TOKEN="$INGEST" "$BIN" analyze "$WORK/a.jtl" -o "$WORK/auth.rvl" --reveal-url "$AUTH" --project smoke --json >"$WORK/auth-up.json" 2>"$WORK/auth-up.log" \
+  || { cat "$WORK/auth-up.log" >&2; fail "analyze --reveal-url with an ingest token failed"; }
+AR="$(json "d['upload']['report_id']" <"$WORK/auth-up.json")"
+[ "$(status -H "Authorization: Bearer $INGEST" -H 'content-type: application/json' -d '{}' "$AUTH/api/reports/$AR/shares")" = 403 ] \
+  || fail "an ingest token could create a share link"
+share="$(curl -fs -H "Authorization: Bearer $WRITE" -H 'content-type: application/json' -d '{}' "$AUTH/api/reports/$AR/shares")" \
+  || fail "a write token cannot create a share link"
+SHARE_PATH="$(echo "$share" | json "d['path']")"
+[ "$(status "$AUTH$SHARE_PATH")" = 200 ] || fail "the share link does not open without signing in"
+[ "$(status "$AUTH/reports/$AR")" = 401 ] || [ "$(status "$AUTH/reports/$AR")" = 303 ] || fail "the share link opened more than its report"
+
+echo "smoke: OK (uploads incl. perfsage.ingest, analysis, charts, pages, compare, exports, metadata, perfsage.yaml upload and baseline, share links, auth)"
