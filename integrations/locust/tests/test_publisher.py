@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -83,7 +84,8 @@ def test_create_frames_throttle_abort_finish(fake: FakeReveal, tmp_path: Path) -
     assert not fake.state.errors
 
 
-def test_abort_can_be_ignored(fake: FakeReveal, tmp_path: Path) -> None:
+def test_abort_can_be_ignored(fake: FakeReveal, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING, logger="reveal_locust")
     fake.state.abort_at[("0", 0)] = "stop"
     aborts: list[str] = []
     opts = PublisherOptions(flush_interval_s=0.05, honor_abort=False)
@@ -94,6 +96,7 @@ def test_abort_can_be_ignored(fake: FakeReveal, tmp_path: Path) -> None:
     assert result.drained
     assert aborts == []
     assert result.stats.abort_reason == "stop"
+    assert "Reveal asked to abort the test (stop); ignored because of --reveal-ignore-abort" in caplog.text
 
 
 def test_outage_spools_frames_and_replays_them_in_order(fake: FakeReveal, tmp_path: Path) -> None:

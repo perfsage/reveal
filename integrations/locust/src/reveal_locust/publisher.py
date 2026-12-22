@@ -20,6 +20,7 @@ Under Locust, gevent turns these threads into greenlets.
 from __future__ import annotations
 
 import gzip
+import logging
 import random
 import threading
 import time
@@ -30,6 +31,8 @@ from pathlib import Path
 from .client import ApiError, RevealClient
 from .ingest import IngestRecord, encode_record
 from .spool import FrameSpool
+
+logger = logging.getLogger(__name__)
 
 MAX_RUN_RECREATIONS = 3
 
@@ -311,9 +314,14 @@ class LivePublisher:
     def _handle_abort(self, reason: str | None) -> None:
         text = reason or "Reveal requested an abort"
         self._abort_reason = text
-        if self.options.honor_abort and not self._abort_fired:
-            self._abort_fired = True
+        if self._abort_fired:
+            return
+        self._abort_fired = True
+        if self.options.honor_abort:
             self._on_abort(text)
+        else:
+            logger.warning("reveal-locust: Reveal asked to abort the test (%s); ignored because of "
+                           "--reveal-ignore-abort", text)  # fmt: skip
 
     # -- shutdown --------------------------------------------------------------------------
     def finish(self, timeout_s: float) -> PublishResult:
