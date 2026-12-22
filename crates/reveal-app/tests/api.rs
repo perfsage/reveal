@@ -638,7 +638,9 @@ async fn upload_accepts_metadata_fields_query_parameters_and_run_context() {
     assert_eq!(m["tags"], json!({"nightly": "yes"}));
     assert_eq!(m["run_context_json"], CONTEXT, "stored verbatim");
     assert_eq!(m["field_sources"]["scenario"], "flag");
-    assert_eq!(m["field_sources"]["project"], "run_context");
+    assert_eq!(m["field_sources"]["release.version"], "probe");
+    assert_eq!(m["field_sources"]["ci.branch"], "flag");
+    assert_eq!(m["field_sources"].get("project"), None, "the document does not say");
     let rep = h.get(&format!("/api/reports/{id}")).await.json();
     assert_eq!((rep["project"].as_str(), rep["release_version"].as_str()), (Some("checkout"), Some("1.4.3")));
 }
@@ -701,7 +703,7 @@ async fn paste_and_chunked_sessions_accept_metadata() {
             Method::POST,
             "/api/uploads/sessions?branch=main",
             json!({"filename": "w.jtl", "size": 10, "scenario": "soak", "tags": {"a": "b"},
-                   "run_context": {"project": "chunked"}}),
+                   "run_context": {"schema": "perfsage.run-context/1.0", "run_id": "s-1", "project": "chunked"}}),
         )
         .await;
     assert_eq!(s.status, StatusCode::CREATED, "{}", s.text());
@@ -737,7 +739,7 @@ async fn metadata_patch_is_partial_and_marked_manual() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let m = r.json();
     assert_eq!((m["project"].as_str(), m["release_version"].as_str()), (Some("p"), Some("2")));
-    assert_eq!(m["field_sources"]["release_version"], "manual");
+    assert_eq!(m["field_sources"]["release.version"], "manual");
     assert_eq!(m["field_sources"]["project"], "flag", "untouched fields keep their source");
 
     let cleared = h.json_req(Method::PATCH, &uri, json!({"project": null, "tags": null})).await.json();
@@ -826,7 +828,7 @@ async fn pages_show_run_metadata_and_the_edit_form_patches_it() {
     assert!(ok.text().starts_with("<div id=\"run-meta\""), "{}", ok.text());
     assert!(ok.text().contains("2.0.0") && ok.text().contains("Saved"));
     let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
-    assert_eq!(m["field_sources"]["release_version"], "manual");
+    assert_eq!(m["field_sources"]["release.version"], "manual");
     assert_eq!(m["field_sources"]["project"], "flag", "unchanged form fields keep their source");
     assert_eq!(m["field_sources"]["tags"], "flag");
     assert_eq!(m["scenario"], Value::Null);
@@ -834,4 +836,46 @@ async fn pages_show_run_metadata_and_the_edit_form_patches_it() {
     let bad = h.send(hx("tags=oops")).await;
     assert_eq!(bad.status, StatusCode::OK, "htmx needs a 200 to swap: {}", bad.text());
     assert!(bad.text().contains("invalid tags") && bad.text().contains("oops"), "{}", bad.text());
+}
+
+/// Stored metadata re-expressed as a Run Context must satisfy the contract's `field_sources`.
+#[tokio::test]
+async fn stored_metadata_maps_back_to_a_conforming_run_context() {
+    let h = harness().await;
+    let up = h
+        .upload_to(
+            "/api/uploads/upload?environment=lab",
+            "run.jtl",
+            &jtl(400),
+            &[("run_context", CONTEXT), ("git_sha", "abc"), ("tags", r#"{"a":"b"}"#)],
+        )
+        .await
+        .json();
+    let id = up["report_id"].as_str().unwrap().to_string();
+    h.finish(up["job_id"].as_str().unwrap()).await;
+    let uri = format!("/api/reports/{id}/metadata");
+    h.json_req(Method::PATCH, &uri, json!({"ci_build_url": "https://ci/9", "branch": "main"})).await;
+    let stored = h.get(&uri).await.json();
+
+    let mut doc = json!({"schema": "perfsage.run-context/1.0"});
+    for (column, path) in reveal_engine::run::CONTEXT_PATHS {
+        if !stored[column].is_null() {
+            let pointer = path.split('.').fold(&mut doc, |node, key| &mut node[key]);
+            *pointer = stored[column].clone();
+        }
+    }
+    doc["tags"] = stored["tags"].clone();
+    doc["field_sources"] = stored["field_sources"].clone();
+
+    let allowed = ["probe", "ci", "signalpilot", "manual", "flag", "derived"];
+    let sources = doc["field_sources"].as_object().unwrap();
+    assert!(sources.len() >= 5, "{sources:?}");
+    for (path, source) in sources {
+        assert!(allowed.contains(&source.as_str().unwrap()), "{path}: {source}");
+        let pointer = format!("/{}", path.replace('.', "/"));
+        assert!(doc.pointer(&pointer).is_some(), "{path} does not name a field of {doc}");
+    }
+    assert_eq!(sources["environment.name"], "flag");
+    assert_eq!(sources["ci.url"], "manual");
+    assert_eq!(sources["release.git_sha"], "flag");
 }

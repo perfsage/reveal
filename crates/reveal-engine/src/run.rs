@@ -19,8 +19,9 @@ pub const TEXT_FIELDS: [&str; 10] = [
     "branch",
 ];
 
-/// Where each text field lives in a Run Context document.
-const CONTEXT_PATHS: [(&str, &str); 10] = [
+/// Column / API name ↔ dotted path in a Run Context document. `field_sources` is keyed by
+/// the path (`tags` has the same name in both).
+pub const CONTEXT_PATHS: [(&str, &str); 10] = [
     ("project", "project"),
     ("scenario", "scenario"),
     ("run_id", "run_id"),
@@ -32,6 +33,10 @@ const CONTEXT_PATHS: [(&str, &str); 10] = [
     ("ci_build_url", "ci.url"),
     ("branch", "ci.branch"),
 ];
+
+/// The `field_sources` values the Run Context contract allows.
+const CONTRACT_SOURCES: [&str; 6] = ["probe", "ci", "signalpilot", "manual", "flag", "derived"];
+const FINGERPRINT_PREFIX: &str = "sha256:";
 
 const SCHEMA_PREFIX: &str = "perfsage.run-context/";
 pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
@@ -63,7 +68,7 @@ fn max_chars(field: &str) -> usize {
 fn check_text(field: &str, value: &str, max: usize) -> Result<(), RunError> {
     let n = value.chars().count();
     if n > max {
-        return Err(invalid(field, format!("at most {max} characters, got {n}")));
+        return Err(invalid(field, format!("Reveal stores at most {max} characters, got {n}")));
     }
     if value.chars().any(char::is_control) {
         return Err(invalid(field, format!("control characters are not allowed: {value:?}")));
@@ -106,6 +111,26 @@ pub fn tags_from_value(v: &Value) -> Result<BTreeMap<String, String>, RunError> 
             None => Err(invalid("tags", format!("value of {k:?} must be a string, got {v}"))),
         })
         .collect()
+}
+
+/// The contract's schema pattern: `perfsage.run-context/1.(0|[1-9][0-9]*)`.
+fn is_supported_schema(schema: &str) -> bool {
+    schema.strip_prefix(SCHEMA_PREFIX).and_then(|v| v.strip_prefix("1.")).is_some_and(|minor| {
+        !minor.is_empty()
+            && minor.bytes().all(|b| b.is_ascii_digit())
+            && (minor == "0" || !minor.starts_with('0'))
+    })
+}
+
+fn is_fingerprint(value: &str) -> bool {
+    value.strip_prefix(FINGERPRINT_PREFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// `v` if it is a `field_sources` value the contract allows.
+fn contract_source(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).filter(|s| CONTRACT_SOURCES.contains(s))
 }
 
 fn lookup<'a>(doc: &'a Map<String, Value>, path: &str) -> Result<Option<&'a str>, RunError> {
@@ -159,6 +184,18 @@ impl RunMetadata {
 
     /// Sets (or, for an empty value, clears) a text field and records `source`.
     pub fn set(&mut self, field: &str, value: &str, source: &str) -> Result<(), RunError> {
+        self.put(field, value, Some(source))
+    }
+
+    fn record(&mut self, path: &str, source: Option<&str>) {
+        match source {
+            Some(s) => self.field_sources.insert(path.to_string(), s.to_string()),
+            None => self.field_sources.remove(path),
+        };
+    }
+
+    /// Like [`set`](Self::set); `None` means the origin of the value is unknown.
+    fn put(&mut self, field: &str, value: &str, source: Option<&str>) -> Result<(), RunError> {
         let value = value.trim();
         check_text(field, value, max_chars(field))?;
         if field == "ci_build_url"
@@ -167,14 +204,25 @@ impl RunMetadata {
         {
             return Err(invalid(field, format!("must be an http(s) URL, got {value:?}")));
         }
-        let slot = self.slot(field).ok_or_else(|| invalid(field, "unknown metadata field"))?;
-        *slot = (!value.is_empty()).then(|| value.to_string());
-        self.field_sources.insert(field.to_string(), source.to_string());
+        if field == "testbed_fingerprint" && !value.is_empty() && !is_fingerprint(value) {
+            return Err(invalid(
+                field,
+                format!("must be sha256: followed by 64 lower-case hex digits, got {value:?}"),
+            ));
+        }
+        let unknown = || invalid(field, "unknown metadata field");
+        let path = CONTEXT_PATHS.iter().find(|(f, _)| *f == field).ok_or_else(unknown)?.1;
+        *self.slot(field).ok_or_else(unknown)? = (!value.is_empty()).then(|| value.to_string());
+        self.record(path, source);
         Ok(())
     }
 
     /// Replaces the tags.
     pub fn set_tags(&mut self, tags: BTreeMap<String, String>, source: &str) -> Result<(), RunError> {
+        self.put_tags(tags, Some(source))
+    }
+
+    fn put_tags(&mut self, tags: BTreeMap<String, String>, source: Option<&str>) -> Result<(), RunError> {
         if tags.len() > MAX_TAGS {
             return Err(invalid("tags", format!("at most {MAX_TAGS} tags, got {}", tags.len())));
         }
@@ -186,7 +234,7 @@ impl RunMetadata {
             check_text("tags", v, MAX_TAG_VALUE)?;
         }
         self.tags = tags;
-        self.field_sources.insert("tags".into(), source.to_string());
+        self.record("tags", source);
         Ok(())
     }
 
@@ -196,8 +244,9 @@ impl RunMetadata {
         self.set_tags(tags_from_value(&v)?, source)
     }
 
-    /// Stores a Run Context document and fills the fields it names. Unless `source` is
-    /// given, each field keeps the document's own `field_sources` entry, else `run_context`.
+    /// Stores a Run Context document and fills the fields it names. `source`, when given,
+    /// marks them all (an edit); otherwise each keeps the document's `field_sources` entry,
+    /// `release.*` falls back to `release.source`, and the rest have no entry.
     /// Nothing changes when the document is rejected.
     pub fn apply_context(&mut self, raw: &str, source: Option<&str>) -> Result<(), RunError> {
         if raw.len() > MAX_CONTEXT_BYTES {
@@ -209,28 +258,31 @@ impl RunMetadata {
         let value: Value =
             serde_json::from_str(raw).map_err(|e| invalid("run_context", format!("not valid JSON: {e}")))?;
         let doc = value.as_object().ok_or_else(|| invalid("run_context", "must be a JSON object"))?;
-        if let Some(schema) = lookup(doc, "schema")? {
-            let major_one =
-                schema.strip_prefix(SCHEMA_PREFIX).is_some_and(|v| v == "1" || v.starts_with("1."));
-            if !major_one {
-                return Err(invalid(
-                    "run_context",
-                    format!("unsupported schema {schema:?}; this build reads {SCHEMA_PREFIX}1.x"),
-                ));
-            }
+        let required = |key: &str| {
+            lookup(doc, key)?
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| invalid("run_context", format!("missing required field {key}")))
+        };
+        let schema = required("schema")?;
+        if !is_supported_schema(schema) {
+            return Err(invalid(
+                "run_context",
+                format!("unsupported schema {schema:?}; this build reads {SCHEMA_PREFIX}1.x"),
+            ));
         }
+        required("run_id")?;
+        required("project")?;
+        let entries = doc.get("field_sources");
+        let release = contract_source(doc.get("release").and_then(|r| r.get("source")));
         let declared = |path: &str| {
-            source.unwrap_or_else(|| {
-                doc.get("field_sources")
-                    .and_then(|s| s.get(path))
-                    .and_then(Value::as_str)
-                    .unwrap_or("run_context")
-            })
+            source
+                .or_else(|| contract_source(entries.and_then(|s| s.get(path))))
+                .or(release.filter(|_| path.starts_with("release.")))
         };
         let mut next = self.clone();
         for (field, path) in CONTEXT_PATHS {
             if let Some(v) = lookup(doc, path)?.filter(|v| !v.trim().is_empty()) {
-                next.set(field, v, declared(path))?;
+                next.put(field, v, declared(path))?;
             }
         }
         match doc.get("tags") {
@@ -238,18 +290,19 @@ impl RunMetadata {
             Some(v) => {
                 let tags = tags_from_value(v)?;
                 if !tags.is_empty() {
-                    next.set_tags(tags, declared("tags"))?;
+                    next.put_tags(tags, declared("tags"))?;
                 }
             }
         }
         next.run_context_json = Some(raw.to_string());
-        next.field_sources.insert("run_context_json".into(), source.unwrap_or("run_context").into());
         *self = next;
         Ok(())
     }
 
-    /// Fills fields from GitHub Actions, GitLab CI or Jenkins variables.
-    pub fn apply_ci(&mut self, var: impl Fn(&str) -> Option<String>) -> Result<(), RunError> {
+    /// Fills fields from GitHub Actions, GitLab CI or Jenkins variables. A value Reveal
+    /// cannot store is skipped and returned, so that CI detection never fails a run.
+    #[must_use = "report the skipped values"]
+    pub fn apply_ci(&mut self, var: impl Fn(&str) -> Option<String>) -> Vec<RunError> {
         let var = |k: &str| var(k).filter(|v| !v.trim().is_empty());
         let (provider, sha, url, branch) = if var("GITHUB_RUN_ID").is_some() || var("GITHUB_SHA").is_some() {
             let url = match (var("GITHUB_SERVER_URL"), var("GITHUB_REPOSITORY"), var("GITHUB_RUN_ID")) {
@@ -260,21 +313,20 @@ impl RunMetadata {
         } else if var("CI_COMMIT_SHA").is_some() || var("CI_PIPELINE_URL").is_some() {
             ("gitlab", var("CI_COMMIT_SHA"), var("CI_PIPELINE_URL"), var("CI_COMMIT_REF_NAME"))
         } else if var("BUILD_NUMBER").is_some() || var("BUILD_URL").is_some() {
-            ("jenkins", var("GIT_COMMIT"), var("BUILD_URL"), None)
+            let branch = var("BRANCH_NAME").or_else(|| var("GIT_BRANCH"));
+            ("jenkins", var("GIT_COMMIT"), var("BUILD_URL"), branch)
         } else {
-            return Ok(());
+            return Vec::new();
         };
-        for (field, value) in [
+        [
             ("ci_provider", Some(provider.to_string())),
             ("git_sha", sha),
             ("ci_build_url", url),
             ("branch", branch),
-        ] {
-            if let Some(v) = value {
-                self.set(field, &v, "ci")?;
-            }
-        }
-        Ok(())
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| self.set(field, &value?, "ci").err())
+        .collect()
     }
 }
 
@@ -292,6 +344,12 @@ mod tests {
         m.set("project", "  checkout ", "flag").unwrap();
         assert_eq!(m.get("project"), Some("checkout"));
         assert_eq!(m.field_sources["project"], "flag");
+        m.set("release_version", "1", "flag").unwrap();
+        m.set("environment", "lab", "flag").unwrap();
+        m.set("ci_build_url", "https://ci/1", "flag").unwrap();
+        for path in ["release.version", "environment.name", "ci.url"] {
+            assert_eq!(m.field_sources[path], "flag", "{path}");
+        }
         m.set("project", "", "manual").unwrap();
         assert_eq!(m.get("project"), None);
         assert_eq!(m.field_sources["project"], "manual");
@@ -327,7 +385,7 @@ mod tests {
     fn a_run_context_document_fills_fields_and_is_kept_verbatim() {
         let raw = r#"{"schema":"perfsage.run-context/1.0","run_id":"01J","project":"checkout","scenario":"peak",
             "release":{"version":"1.4.3","git_sha":"abc","source":"probe"},
-            "environment":{"name":"lab","testbed_fingerprint":"sha256:aa"},
+            "environment":{"name":"lab","testbed_fingerprint":"sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"},
             "ci":{"provider":"github","url":"https://ci/1","branch":"main"},
             "tags":{"nightly":"yes"},"field_sources":{"release.version":"probe"},"extra":{"kept":1}}"#;
         let mut m = RunMetadata::default();
@@ -340,7 +398,10 @@ mod tests {
             ("release_version", "1.4.3"),
             ("git_sha", "abc"),
             ("environment", "lab"),
-            ("testbed_fingerprint", "sha256:aa"),
+            (
+                "testbed_fingerprint",
+                "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+            ),
             ("ci_provider", "github"),
             ("ci_build_url", "https://ci/1"),
             ("branch", "main"),
@@ -348,19 +409,63 @@ mod tests {
             assert_eq!(m.get(field), Some(value), "{field}");
         }
         assert_eq!(m.tags["nightly"], "yes");
-        assert_eq!(m.field_sources["release_version"], "probe");
-        assert_eq!(m.field_sources["project"], "run_context");
+        // The document's own entry, else `release.source` for release fields, else nothing.
+        assert_eq!(m.field_sources["release.version"], "probe");
+        assert_eq!(m.field_sources["release.git_sha"], "probe");
+        assert_eq!(m.field_sources.len(), 2, "{:?}", m.field_sources);
+    }
+
+    #[test]
+    fn a_document_value_replaces_the_source_of_what_it_overrides() {
+        let mut m = RunMetadata::default();
+        assert!(m.apply_ci(env(&[("GITHUB_SHA", "s1"), ("GITHUB_REF_NAME", "main")])).is_empty());
+        m.apply_context(
+            r#"{"schema":"perfsage.run-context/1.0","run_id":"r","project":"p","ci":{"branch":"rel"},
+                "field_sources":{"project":"signalpilot","ci.branch":"guessed"}}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(m.field_sources["project"], "signalpilot");
+        assert!(!m.field_sources.contains_key("ci.branch"), "not an allowed source: {:?}", m.field_sources);
+        assert_eq!(m.field_sources["release.git_sha"], "ci");
+    }
+
+    #[test]
+    fn testbed_fingerprints_follow_the_contract_pattern() {
+        let mut m = RunMetadata::default();
+        let good = format!("sha256:{}", "0a".repeat(32));
+        m.set("testbed_fingerprint", &good, "flag").unwrap();
+        for bad in ["sha256:aa", &good.to_uppercase(), &format!("md5:{}", "0a".repeat(32))] {
+            let e = m.set("testbed_fingerprint", bad, "flag").unwrap_err().to_string();
+            assert!(e.contains("sha256:"), "{e}");
+        }
     }
 
     #[test]
     fn bad_run_context_documents_are_rejected() {
         let huge = format!(r#"{{"x":"{}"}}"#, "y".repeat(70_000));
+        let long = format!(
+            r#"{{"schema":"perfsage.run-context/1.0","run_id":"r","project":"{}"}}"#,
+            "p".repeat(201)
+        );
         for (raw, needle) in [
             ("[1]", "object"),
             ("{", "JSON"),
             (r#"{"schema":"perfsage.run-context/2.0"}"#, "2.0"),
-            (r#"{"release":{"version":7}}"#, "release.version"),
-            (r#"{"environment":"prod"}"#, "environment"),
+            (r#"{"run_id":"r","project":"p"}"#, "schema"),
+            (r#"{"schema":"perfsage.run-context/1.x","run_id":"r","project":"p"}"#, "1.x"),
+            (r#"{"schema":"perfsage.run-context/1.01","run_id":"r","project":"p"}"#, "1.01"),
+            (r#"{"schema":"perfsage.run-context/1.0","project":"p"}"#, "run_id"),
+            (r#"{"schema":"perfsage.run-context/1.0","run_id":"r","project":""}"#, "project"),
+            (
+                r#"{"schema":"perfsage.run-context/1.2","run_id":"r","project":"p","release":{"version":7}}"#,
+                "release.version",
+            ),
+            (
+                r#"{"schema":"perfsage.run-context/1.0","run_id":"r","project":"p","environment":"prod"}"#,
+                "environment",
+            ),
+            (long.as_str(), "at most 200"),
             (huge.as_str(), "65536"),
         ] {
             let mut m = RunMetadata::default();
@@ -372,38 +477,58 @@ mod tests {
 
     #[test]
     fn ci_variables_are_captured_per_provider() {
-        let mut m = RunMetadata::default();
-        m.apply_ci(env(&[
+        let captured = |vars| {
+            let mut m = RunMetadata::default();
+            assert!(m.apply_ci(env(vars)).is_empty());
+            m
+        };
+        let m = captured(&[
             ("GITHUB_SHA", "s1"),
             ("GITHUB_REF_NAME", "main"),
             ("GITHUB_SERVER_URL", "https://github.com"),
             ("GITHUB_REPOSITORY", "o/r"),
             ("GITHUB_RUN_ID", "9"),
-        ]))
-        .unwrap();
+        ]);
         assert_eq!(m.get("ci_provider"), Some("github"));
         assert_eq!(m.get("git_sha"), Some("s1"));
         assert_eq!(m.get("branch"), Some("main"));
         assert_eq!(m.get("ci_build_url"), Some("https://github.com/o/r/actions/runs/9"));
-        assert_eq!(m.field_sources["git_sha"], "ci");
+        assert_eq!(m.field_sources["release.git_sha"], "ci");
 
-        let mut m = RunMetadata::default();
-        m.apply_ci(env(&[
+        let m = captured(&[
             ("CI_COMMIT_SHA", "s2"),
             ("CI_PIPELINE_URL", "https://gl/p/1"),
             ("CI_COMMIT_REF_NAME", "dev"),
-        ]))
-        .unwrap();
+        ]);
         assert_eq!((m.get("ci_provider"), m.get("git_sha")), (Some("gitlab"), Some("s2")));
         assert_eq!((m.get("ci_build_url"), m.get("branch")), (Some("https://gl/p/1"), Some("dev")));
 
-        let mut m = RunMetadata::default();
-        m.apply_ci(env(&[("BUILD_NUMBER", "4"), ("BUILD_URL", "http://j/4/"), ("GIT_COMMIT", "s3")]))
-            .unwrap();
+        let m = captured(&[("BUILD_NUMBER", "4"), ("BUILD_URL", "http://j/4/"), ("GIT_COMMIT", "s3")]);
         assert_eq!((m.get("ci_provider"), m.get("git_sha")), (Some("jenkins"), Some("s3")));
 
-        let mut m = RunMetadata::default();
-        m.apply_ci(env(&[("GIT_COMMIT", "local-only")])).unwrap();
+        let m = captured(&[("GIT_COMMIT", "local-only")]);
         assert_eq!(m, RunMetadata::default(), "a commit variable alone is not a CI run");
+    }
+
+    #[test]
+    fn jenkins_branch_comes_from_branch_name_then_git_branch() {
+        for (vars, branch) in [
+            (&[("BUILD_NUMBER", "1"), ("BRANCH_NAME", "main"), ("GIT_BRANCH", "origin/x")][..], "main"),
+            (&[("BUILD_NUMBER", "1"), ("GIT_BRANCH", "origin/dev")][..], "origin/dev"),
+        ] {
+            let mut m = RunMetadata::default();
+            assert!(m.apply_ci(env(vars)).is_empty());
+            assert_eq!(m.get("branch"), Some(branch));
+        }
+    }
+
+    #[test]
+    fn an_invalid_ci_value_is_skipped_and_reported() {
+        let mut m = RunMetadata::default();
+        let skipped = m.apply_ci(env(&[("BUILD_URL", "jenkins/job/4"), ("GIT_COMMIT", "s3")]));
+        assert_eq!(m.get("ci_build_url"), None);
+        assert_eq!((m.get("git_sha"), m.get("ci_provider")), (Some("s3"), Some("jenkins")));
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].to_string().contains("jenkins/job/4"), "{}", skipped[0]);
     }
 }

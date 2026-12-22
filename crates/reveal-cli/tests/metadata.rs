@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::{Command, Output};
 
-const CI_VARS: [&str; 14] = [
+const CI_VARS: [&str; 16] = [
+    "BRANCH_NAME",
+    "GIT_BRANCH",
     "GITHUB_SHA",
     "GITHUB_REF_NAME",
     "GITHUB_SERVER_URL",
@@ -50,7 +52,11 @@ fn run_of(out: &Output) -> Value {
 fn flags_and_run_context_appear_under_run() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = dir.path().join("run-context.json");
-    std::fs::write(&ctx, r#"{"project":"from-file","scenario":"peak","run_id":"r-1"}"#).unwrap();
+    std::fs::write(
+        &ctx,
+        r#"{"schema":"perfsage.run-context/1.0","project":"from-file","scenario":"peak","run_id":"r-1"}"#,
+    )
+    .unwrap();
     let run = run_of(&analyze(
         dir.path(),
         &[],
@@ -76,7 +82,8 @@ fn flags_and_run_context_appear_under_run() {
     assert_eq!(run["environment"], "lab");
     assert_eq!(run["tags"], json!({"nightly": "yes", "team": "pay"}));
     assert_eq!(run["field_sources"]["project"], "flag");
-    assert_eq!(run["field_sources"]["scenario"], "run_context");
+    assert_eq!(run["field_sources"].get("scenario"), None);
+    assert_eq!(run["field_sources"]["release.version"], "flag");
     assert_eq!(run["git_sha"], Value::Null);
 }
 
@@ -94,11 +101,15 @@ fn ci_variables_are_captured_and_flags_override_them() {
     assert_eq!(run["ci_provider"], "github");
     assert_eq!(run["git_sha"], "abc123");
     assert_eq!(run["ci_build_url"], "https://github.com/o/r/actions/runs/42");
-    assert_eq!(run["field_sources"]["git_sha"], "ci");
+    assert_eq!(run["field_sources"]["release.git_sha"], "ci");
 
     let dir = tempfile::tempdir().unwrap();
     let ctx = dir.path().join("c.json");
-    std::fs::write(&ctx, r#"{"ci":{"branch":"release"}}"#).unwrap();
+    std::fs::write(
+        &ctx,
+        r#"{"schema":"perfsage.run-context/1.0","run_id":"r","project":"p","ci":{"branch":"release"}}"#,
+    )
+    .unwrap();
     let run = run_of(&analyze(dir.path(), &github, &["--run-context", ctx.to_str().unwrap()]));
     assert_eq!(run["branch"], "release", "the run context file beats CI");
 
@@ -124,4 +135,26 @@ fn bad_metadata_fails_before_analysing_and_says_why() {
         );
         assert!(!dir.path().join("r.rvl").exists(), "{args:?}: no bundle is written");
     }
+}
+
+#[test]
+fn an_unusable_ci_value_warns_but_does_not_break_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let ci = [("BUILD_NUMBER", "4"), ("BUILD_URL", "job/4"), ("GIT_COMMIT", "s3")];
+    let out = analyze(
+        dir.path(),
+        &ci,
+        &["--fail-on-breach", "--p90-ms", "60000", "--p99-ms", "60000", "--error-rate-pct", "100"],
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("warning:") && err.contains("ci_build_url") && err.contains("job/4"), "{err}");
+    let run = run_of(&out);
+    assert_eq!(run["ci_build_url"], Value::Null);
+    assert_eq!(run["git_sha"], "s3");
+
+    let long = "x".repeat(300);
+    let out = analyze(dir.path(), &ci, &["--project", &long]);
+    assert_eq!(out.status.code(), Some(1), "explicit flags stay strict");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--project"));
 }

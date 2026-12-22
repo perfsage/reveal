@@ -84,7 +84,6 @@ fn patch_json(m: &mut RunMetadata, body: &[u8]) -> AppResult<()> {
     if let Some(raw) = patch.get("run_context") {
         if raw.get() == "null" {
             m.run_context_json = None;
-            m.field_sources.insert("run_context_json".into(), MANUAL.into());
         } else {
             m.apply_context(&text_or_raw(raw), Some(MANUAL))?;
         }

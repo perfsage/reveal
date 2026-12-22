@@ -855,7 +855,9 @@ mod tests {
         let _b = db.create_report("b", "b", 0).await.unwrap();
         let mut m = meta("checkout", "peak", "r1");
         m.set_tags_json(r#"{"k":"v"}"#, "flag").unwrap();
-        m.apply_context(r#"{"project":"ignored-later","z":1,  "a":2}"#, None).unwrap();
+        let doc =
+            r#"{"schema":"perfsage.run-context/1.0","run_id":"r1","project":"ignored-later","z":1,  "a":2}"#;
+        m.apply_context(doc, None).unwrap();
         m.set("project", "checkout", "flag").unwrap();
         db.set_run_metadata(&a.id, &m).await.unwrap();
         assert_eq!(db.report(&a.id).await.unwrap().unwrap().run_metadata().unwrap(), m);
