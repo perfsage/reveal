@@ -4,6 +4,7 @@
 set -euo pipefail
 
 BIN="${1:-target/release/reveal}"
+case "$BIN" in /*) ;; *) BIN="$PWD/$BIN" ;; esac
 PORT="${SMOKE_PORT:-18765}"
 BASE="http://127.0.0.1:${PORT}"
 WORK="$(mktemp -d)"
@@ -53,11 +54,11 @@ case "$verdict" in pass | warn | fail) ;; *) fail "unexpected verdict $verdict" 
 
 n_ok="$(curl -fs "$BASE/api/reports/$A/charts" | json "sum(1 for c in d['charts'] if c['available'])")"
 [ "$n_ok" -ge 20 ] || fail "only $n_ok charts available for a JMeter report"
-curl -fs "$BASE/api/reports/$A/charts/fig-rt-scatter" | json "d['status']" | grep -qx ok || fail "scatter chart not ok"
+[ "$(curl -fs "$BASE/api/reports/$A/charts/fig-rt-scatter" | json "d['status']")" = ok ] || fail "scatter chart not ok"
 
 body_has "$BASE/reports/$A" "smoke-a" || fail "report page does not show the report name"
 body_has "$BASE/reports?per_page=25" "smoke-b" || fail "report list does not show uploads"
-curl -fs "$BASE/api/compare?a=$A&b=$B" | json "len(d['overall'])" | grep -qx 7 || fail "compare returned the wrong metric count"
+[ "$(curl -fs "$BASE/api/compare?a=$A&b=$B" | json "len(d['overall'])")" = 7 ] || fail "compare returned the wrong metric count"
 curl -fs "$BASE/api/reports/$K/analysis" >/dev/null || fail "k6 report analysis failed"
 
 body_has "$BASE/api/exports/$A/html" 'class="export-footer"' || fail "HTML export is missing its footer"

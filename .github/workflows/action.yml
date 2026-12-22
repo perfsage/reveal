@@ -1,7 +1,9 @@
 name: action
 
-# Runs the composite action in this repository against a locally built and packaged binary,
-# served over HTTP the way GitHub Releases serves it.
+# Runs the composite action in this repository against a locally built and packaged binary.
+# The `uses: ./` steps download the archives from file:// URLs; downloading over HTTP and
+# uploading to a Reveal server run in one step, because Windows runners stop a step's background
+# processes when the step ends.
 
 on:
   push:
@@ -37,18 +39,8 @@ jobs:
           for f in "$RUNNER_TEMP"/site/ok/*.sha256; do
             sed 's/^[0-9a-f]\{8\}/00000000/' "$f" >"$RUNNER_TEMP/site/tampered/$(basename "$f")"
           done
-      # Background processes must outlive their step; Start-Process detaches them on Windows.
-      - name: Serve the archives
-        if: runner.os != 'Windows'
-        run: nohup python -m http.server 18799 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" >"$RUNNER_TEMP/http.log" 2>&1 &
-      - name: Serve the archives (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Start-Process -NoNewWindow -FilePath python -ArgumentList "-m","http.server","18799","--bind","127.0.0.1","--directory","$env:RUNNER_TEMP\site"
-      - name: Wait for the archive server
-        run: |
-          for _ in $(seq 1 100); do curl -fs http://127.0.0.1:18799/ok/ >/dev/null && break; sleep 0.2; done
-          curl -fs http://127.0.0.1:18799/ok/ >/dev/null
+          if [ "$RUNNER_OS" = Windows ]; then site="file:///$(cygpath -m "$RUNNER_TEMP/site")"; else site="file://$RUNNER_TEMP/site"; fi
+          echo "SITE_URL=$site" >>"$GITHUB_ENV"
       - name: Test inputs
         run: |
           target/release/reveal gen --rows 20000 --seed 7 -o "$RUNNER_TEMP/run.jtl"
@@ -79,7 +71,7 @@ jobs:
           results: ${{ runner.temp }}/run.jtl
           config: ${{ runner.temp }}/pass.yaml
           version: ${{ env.REVEAL_VERSION }}
-          download-url: http://127.0.0.1:18799/ok
+          download-url: ${{ env.SITE_URL }}/ok
           comment: "false"
       - name: Check the passing run
         env:
@@ -104,7 +96,7 @@ jobs:
           config: ${{ runner.temp }}/strict.yaml
           baseline: ${{ steps.pass.outputs.bundle }}
           version: ${{ env.REVEAL_VERSION }}
-          download-url: http://127.0.0.1:18799/ok
+          download-url: ${{ env.SITE_URL }}/ok
           comment: "false"
       - name: Check the breach failed the step
         env:
@@ -126,7 +118,7 @@ jobs:
         with:
           results: ${{ runner.temp }}/run.jtl
           version: ${{ env.REVEAL_VERSION }}
-          download-url: http://127.0.0.1:18799/tampered
+          download-url: ${{ env.SITE_URL }}/tampered
           comment: "false"
       - name: Check the tampered archive was refused
         env:
@@ -146,57 +138,42 @@ jobs:
           token="$(target/release/reveal token create --name ci --scope ingest)"
           echo "::add-mask::$token"
           echo "HUB_TOKEN=$token" >>"$GITHUB_ENV"
-      - name: Start a Reveal server
-        if: runner.os != 'Windows'
+      - name: Download over HTTP, upload twice, get run 1 as the baseline of run 2
         env:
           PERFSAGE_SECRET: action-test-secret-0123456789abcdef
           DATA_DIR: ${{ runner.temp }}/hub
           DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
-        run: nohup target/release/reveal serve --host 127.0.0.1 --port 18800 >"$RUNNER_TEMP/hub.log" 2>&1 &
-      - name: Start a Reveal server (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          PERFSAGE_SECRET: action-test-secret-0123456789abcdef
-          DATA_DIR: ${{ runner.temp }}/hub
-          DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
-        run: Start-Process -NoNewWindow -FilePath target\release\reveal.exe -ArgumentList "serve","--host","127.0.0.1","--port","18800" -RedirectStandardError "$env:RUNNER_TEMP\hub.log"
-      - name: Wait for the Reveal server
         run: |
-          for _ in $(seq 1 150); do curl -fs http://127.0.0.1:18800/healthz >/dev/null && break; sleep 0.2; done
-          curl -fs http://127.0.0.1:18800/healthz
-      - name: Upload run 1
-        id: up1
-        uses: ./
-        with:
-          results: ${{ runner.temp }}/run.jtl
-          config: ${{ runner.temp }}/pass.yaml
-          version: ${{ env.REVEAL_VERSION }}
-          download-url: http://127.0.0.1:18799/ok
-          reveal-url: http://127.0.0.1:18800
-          reveal-token: ${{ env.HUB_TOKEN }}
-          comment: "false"
-      - name: Upload run 2
-        id: up2
-        uses: ./
-        with:
-          results: ${{ runner.temp }}/run.jtl
-          config: ${{ runner.temp }}/pass.yaml
-          version: ${{ env.REVEAL_VERSION }}
-          download-url: http://127.0.0.1:18799/ok
-          reveal-url: http://127.0.0.1:18800
-          reveal-token: ${{ env.HUB_TOKEN }}
-          comment: "false"
-      - name: Check the hub picked run 1 as the baseline of run 2
-        env:
-          URL1: ${{ steps.up1.outputs.report-url }}
-          URL2: ${{ steps.up2.outputs.report-url }}
-          JSON: ${{ steps.up2.outputs.json }}
-        run: |
-          id1="${URL1##*/}"
-          [ -n "$id1" ] && [ -n "$URL2" ] || { echo "missing report URLs: '$URL1' '$URL2'"; exit 1; }
-          got="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["upload"]["baseline"]["id"])' "$JSON")"
+          python -m http.server 18799 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" >"$RUNNER_TEMP/http.log" 2>&1 &
+          http_pid=$!
+          target/release/reveal serve --host 127.0.0.1 --port 18800 >"$RUNNER_TEMP/hub.log" 2>&1 &
+          hub_pid=$!
+          trap 'kill "$http_pid" "$hub_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 150); do
+            curl -fs http://127.0.0.1:18799/ok/ >/dev/null && curl -fs http://127.0.0.1:18800/healthz >/dev/null && break
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18799/ok/ >/dev/null
+          curl -fsS http://127.0.0.1:18800/healthz >/dev/null
+
+          # The action's two scripts, with the environment action.yml gives them.
+          GITHUB_OUTPUT="$RUNNER_TEMP/install.out" GITHUB_PATH="$RUNNER_TEMP/install.path" \
+            REVEAL_VERSION="$REVEAL_VERSION" REVEAL_DOWNLOAD_URL=http://127.0.0.1:18799/ok \
+            bash integrations/github/install.sh
+          bin="$(sed -n 's/^path=//p' "$RUNNER_TEMP/install.out")"
+          for n in 1 2; do
+            GITHUB_OUTPUT="$RUNNER_TEMP/up$n.out" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/up$n.md" REVEAL_BIN="$bin" \
+              INPUT_RESULTS="$RUNNER_TEMP/run.jtl" INPUT_CONFIG="$RUNNER_TEMP/pass.yaml" \
+              INPUT_REVEAL_URL=http://127.0.0.1:18800 INPUT_REVEAL_TOKEN="$HUB_TOKEN" INPUT_COMMENT=false \
+              bash integrations/github/run.sh
+            cp "$(sed -n 's/^json=//p' "$RUNNER_TEMP/up$n.out")" "$RUNNER_TEMP/up$n.json"
+          done
+          url1="$(sed -n 's/^report-url=//p' "$RUNNER_TEMP/up1.out")"
+          id1="${url1##*/}"
+          [ -n "$id1" ] || { echo "run 1 has no report URL"; exit 1; }
+          got="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["upload"]["baseline"]["id"])' "$RUNNER_TEMP/up2.json")"
           [ "$got" = "$id1" ] || { echo "baseline $got, expected $id1"; exit 1; }
+          echo "run 2 was compared with run 1 ($id1)"
       - name: Server log
         if: failure()
         run: cat "$RUNNER_TEMP/hub.log" "$RUNNER_TEMP/http.log" || true
