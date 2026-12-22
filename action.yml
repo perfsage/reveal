@@ -1,0 +1,119 @@
+name: PerfSage Reveal
+description: >-
+  Analyse load-test results (JMeter, k6, Locust, Gatling, CSV), gate on your SLOs, compare with
+  the baseline and post the verdict on the pull request.
+author: PerfSage
+branding:
+  icon: activity
+  color: purple
+
+inputs:
+  results:
+    description: Load-test results file (JTL/CSV, JMeter XML, k6 JSON/CSV, Locust CSV, Gatling simulation.log, perfsage.ingest NDJSON; .gz/.zst too).
+    required: true
+  version:
+    description: "Reveal release to run, e.g. 2.1.0. Default: the vX.Y.Z tag this action is used at, else the latest release."
+    required: false
+    default: ""
+  config:
+    description: "Project file with SLOs and defaults. Default: ./perfsage.yaml when it exists."
+    required: false
+    default: ""
+  baseline:
+    description: Report bundle (.rvl) of an earlier run to compare with. With an upload, the server's last passing run is used instead when this is empty.
+    required: false
+    default: ""
+  reveal-url:
+    description: Reveal server to upload the run to (implies upload).
+    required: false
+    default: ""
+  reveal-token:
+    description: "API token with the ingest scope for reveal-url. Default: the REVEAL_TOKEN environment variable, or the one perfsage.yaml names in integrations.reveal.token_env."
+    required: false
+    default: ""
+  upload:
+    description: Upload to integrations.reveal.url from perfsage.yaml.
+    required: false
+    default: "false"
+  fail-on-breach:
+    description: Fail the step when an SLO is breached.
+    required: false
+    default: "true"
+  fail-on-regression:
+    description: Fail the step when the run regressed against the baseline.
+    required: false
+    default: "false"
+  comment:
+    description: Create or update one comment with the verdict on the pull request (needs pull-requests write permission).
+    required: false
+    default: "true"
+  github-token:
+    description: Token for the pull-request comment.
+    required: false
+    default: ${{ github.token }}
+  args:
+    description: Extra `reveal analyze` arguments, separated by spaces (e.g. "--scenario peak --env staging").
+    required: false
+    default: ""
+  repository:
+    description: Repository whose releases hold the binaries.
+    required: false
+    default: perfsage/reveal
+  download-url:
+    description: Download the release archives and .sha256 files from this URL instead of GitHub Releases (mirrors, air-gapped runners).
+    required: false
+    default: ""
+
+outputs:
+  verdict:
+    description: passed, breached or regressed.
+    value: ${{ steps.analyze.outputs.verdict }}
+  exit-code:
+    description: "Exit code of reveal analyze: 0, 2 (SLO breached with fail-on-breach) or 3 (regressed with fail-on-regression)."
+    value: ${{ steps.analyze.outputs.exit-code }}
+  report-url:
+    description: The report on the Reveal server, when uploaded.
+    value: ${{ steps.analyze.outputs.report-url }}
+  summary:
+    description: Path of the Markdown summary.
+    value: ${{ steps.analyze.outputs.summary }}
+  json:
+    description: Path of the full analysis as JSON.
+    value: ${{ steps.analyze.outputs.json }}
+  junit:
+    description: Path of the JUnit XML with one test case per SLO.
+    value: ${{ steps.analyze.outputs.junit }}
+  bundle:
+    description: Path of the report bundle (.rvl), usable as a later baseline.
+    value: ${{ steps.analyze.outputs.bundle }}
+  version:
+    description: The Reveal version that ran.
+    value: ${{ steps.install.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        REVEAL_VERSION: ${{ inputs.version }}
+        REVEAL_ACTION_REF: ${{ github.action_ref }}
+        REVEAL_REPOSITORY: ${{ inputs.repository }}
+        REVEAL_DOWNLOAD_URL: ${{ inputs.download-url }}
+      run: bash "$GITHUB_ACTION_PATH/integrations/github/install.sh"
+    - id: analyze
+      shell: bash
+      env:
+        REVEAL_BIN: ${{ steps.install.outputs.path }}
+        INPUT_RESULTS: ${{ inputs.results }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_REVEAL_URL: ${{ inputs.reveal-url }}
+        INPUT_REVEAL_TOKEN: ${{ inputs.reveal-token }}
+        INPUT_UPLOAD: ${{ inputs.upload }}
+        INPUT_FAIL_ON_BREACH: ${{ inputs.fail-on-breach }}
+        INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/integrations/github/run.sh"

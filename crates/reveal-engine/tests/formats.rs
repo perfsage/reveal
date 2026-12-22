@@ -144,3 +144,106 @@ fn locust_listener_writes_the_columns_the_parser_expects() {
     let cols: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
     assert_eq!(cols.join(","), header);
 }
+
+const PERFSAGE_INGEST: &str = r#"{"schema":"perfsage.ingest/0","run":{"schema":"perfsage.run-context/1.0","run_id":"01J","project":"shop"}}
+{"t":1772359200100,"e":120,"l":"GET /products","s":true,"c":"200","b":5120,"sb":310,"u":5,"tid":"vu-1","g":"inj-1","lat":80,"con":12}
+{"t":1772359200500,"e":843,"l":"POST /cart","s":false,"c":"500","m":"Internal Server Error","u":5}
+{"t":1772359201250,"e":98,"l":"GET /products","s":true,"future_field":{"x":1}}
+{"schema":"perfsage.ingest/0"}
+{"t":1772359201300.5,"e":10,"l":"GET /products","s":true}
+{"t":1772359201400,"e":10,"l":"GET /products"}
+{"t":1772359201400,"e":-4,"l":"GET /products","s":true}
+not json
+"#;
+
+#[test]
+fn perfsage_ingest_records_are_detected_and_parsed() {
+    let out = ingest(PERFSAGE_INGEST);
+    assert_eq!(out.report.meta.format, FormatKind::PerfsageIngest);
+    assert_eq!(out.report.meta.tool, Tool::Perfsage);
+    assert_eq!(out.report.totals.rows, 3, "headers are never requests");
+    assert_eq!(out.report.meta.rejected, 4, "{:?}", out.report.meta.reject_reasons);
+    let reasons: Vec<&str> = out.report.meta.reject_reasons.iter().map(|(r, _)| r.as_str()).collect();
+    assert!(reasons.iter().any(|r| r.contains("invalid perfsage.ingest/0 record")), "{reasons:?}");
+    assert!(reasons.iter().any(|r| r.contains("missing required field s")), "{reasons:?}");
+    assert!(reasons.iter().any(|r| r.contains("negative")), "{reasons:?}");
+    assert_eq!(out.report.totals.min_ts, 1_772_359_200_100, "t is the request start");
+    assert_eq!(out.report.totals.max_end_ts, 1_772_359_201_250 + 98, "the last request to finish");
+    let analysis = analyze(&out.report, &SloConfig::default());
+    assert!((analysis.overall.error_rate_pct - 100.0 / 3.0).abs() < 0.01);
+    assert_eq!(out.report.totals.n_latency, 1);
+    assert_eq!(out.report.totals.n_connect, 1);
+    assert_eq!(out.report.totals.n_all, 2, "u is the active user count");
+    exercise_every_chart(&out);
+}
+
+#[test]
+fn perfsage_ingest_without_a_header_is_detected_from_the_record_keys() {
+    let out = ingest("{\"l\":\"a\",\"s\":true,\"t\":1772359200000,\"e\":5}\n{\"t\":1772359200001,\"e\":7,\"l\":\"a\",\"s\":true}\n");
+    assert_eq!(out.report.meta.format, FormatKind::PerfsageIngest);
+    assert_eq!(out.report.totals.rows, 2);
+}
+
+#[test]
+fn perfsage_ingest_files_may_be_gzip_or_zstd_compressed() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let gz = dir.path().join("run.ndjson.gz");
+    let mut enc =
+        flate2::write::GzEncoder::new(std::fs::File::create(&gz).unwrap(), flate2::Compression::fast());
+    enc.write_all(PERFSAGE_INGEST.as_bytes()).unwrap();
+    enc.finish().unwrap();
+    let zst = dir.path().join("run.ndjson.zst");
+    std::fs::write(&zst, zstd::encode_all(PERFSAGE_INGEST.as_bytes(), 3).unwrap()).unwrap();
+    for path in [gz, zst] {
+        let out = reveal_engine::ingest::ingest_path(&path, IngestOptions::default(), &|_| {})
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(out.report.meta.format, FormatKind::PerfsageIngest, "{}", path.display());
+        assert_eq!(out.report.totals.rows, 3, "{}", path.display());
+    }
+}
+
+/// `spec-valid.ndjson` passes `perfsage-spec/tools/conform.py ingest`; `receiver-lenient.ndjson`
+/// does not (BOM, integral floats, a `schema: null` line, negative optional values) but a
+/// receiver must still read it.
+#[test]
+fn perfsage_ingest_fixtures_are_read_as_the_schema_requires() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/perfsage-ingest");
+    let read = |name: &str| {
+        reveal_engine::ingest::ingest_path(&dir.join(name), IngestOptions::default(), &|_| {})
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let valid = read("spec-valid.ndjson");
+    assert_eq!((valid.report.totals.rows, valid.report.meta.rejected), (3, 0));
+    assert!(valid.warnings.is_empty(), "{:?}", valid.warnings);
+    assert!(valid.run_context.as_deref().is_some_and(|c| c.contains("\"project\":\"shop\"")));
+
+    let lenient = read("receiver-lenient.ndjson");
+    assert_eq!(lenient.report.meta.format, FormatKind::PerfsageIngest);
+    assert_eq!((lenient.report.totals.rows, lenient.report.meta.rejected), (3, 0), "{:?}", lenient.warnings);
+    assert_eq!(lenient.report.totals.min_ts, 1_772_359_200_100);
+    assert_eq!(lenient.report.totals.n_bytes, 1, "the negative b is dropped, the 5120.0 kept");
+    assert_eq!(lenient.report.totals.n_latency, 0);
+    assert_eq!(lenient.report.totals.n_connect, 0);
+    assert_eq!(
+        lenient.warnings,
+        vec!["5 values dropped: negative value dropped: b is negative: -1".to_string()]
+    );
+    assert!(lenient.run_context.is_some(), "the header after a BOM still carries the Run Context");
+}
+
+#[test]
+fn perfsage_ingest_header_carries_the_run_context() {
+    let ctx = reveal_engine::parse::ingest0::header_run_context(PERFSAGE_INGEST.as_bytes()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&ctx.unwrap()).unwrap();
+    assert_eq!(v["project"], "shop");
+    assert_eq!(
+        reveal_engine::parse::ingest0::header_run_context(b"{\"t\":1,\"e\":1,\"l\":\"a\",\"s\":true}\n")
+            .unwrap(),
+        None
+    );
+    let err =
+        reveal_engine::parse::ingest0::header_run_context(b"{\"schema\":\"perfsage.ingest/0\",\"run\":7}\n")
+            .unwrap_err();
+    assert!(err.contains("run") && err.contains('7'), "{err}");
+}

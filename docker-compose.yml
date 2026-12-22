@@ -2,6 +2,10 @@ services:
   app:
     build: .
     env_file: .env
+    environment:
+      # Listen on all interfaces inside the container; .env must set
+      # PERFSAGE_ADMIN_PASSWORD (recommended) or REVEAL_INSECURE_NO_AUTH=true.
+      HOST: 0.0.0.0
     ports:
       - "8000:8000"
     volumes:

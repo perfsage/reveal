@@ -1,11 +1,16 @@
 name: Release
 
+# On a vX.Y.Z tag: builds, checks and packages every platform, then publishes the release.
+# On pull requests and by hand: the same build, check and packaging as a dry run; nothing is published.
+
 on:
   push:
     tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   binaries:
@@ -17,32 +22,48 @@ jobs:
           - { name: linux-aarch64, runner: ubuntu-24.04-arm, container: "rust:1-bookworm" }
           - { name: macos-aarch64, runner: macos-latest }
           - { name: macos-x86_64, runner: macos-15-intel }
+          - { name: windows-x86_64, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.container == ''
+      - name: Version
+        run: |
+          version="$(tr -d '[:space:]' <VERSION)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "::error title=Release::tag $GITHUB_REF_NAME does not match VERSION $version"
+            exit 1
+          fi
+          echo "REVEAL_VERSION=$version" >>"$GITHUB_ENV"
       - run: cargo build --release --locked -p reveal-cli
       - run: scripts/check-binary.sh
       - name: Package
-        shell: bash
+        run: scripts/package.sh "$REVEAL_VERSION" "${{ matrix.name }}" .
+      - name: Install the archive the way the action does
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          dir="reveal-${version}-${{ matrix.name }}"
-          mkdir "$dir"
-          cp target/release/reveal README.md LICENSE CHANGELOG.md "$dir/"
-          cp -r integrations "$dir/"
-          tar czf "$dir.tar.gz" "$dir"
-          if command -v sha256sum >/dev/null; then sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"; else shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"; fi
+          if [ "$RUNNER_OS" = Windows ]; then site="file:///$(cygpath -m "$PWD")"; else site="file://$PWD"; fi
+          GITHUB_OUTPUT="$RUNNER_TEMP/install.out" GITHUB_PATH="$RUNNER_TEMP/install.path" \
+            REVEAL_VERSION="$REVEAL_VERSION" REVEAL_DOWNLOAD_URL="$site" bash integrations/github/install.sh
+          grep -qx "version=$REVEAL_VERSION" "$RUNNER_TEMP/install.out"
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.name }}
-          path: reveal-*.tar.gz*
+          retention-days: ${{ github.ref_type == 'tag' && 90 || 3 }}
+          path: |
+            reveal-*.tar.gz*
+            reveal-*.zip*
 
   release:
+    if: github.ref_type == 'tag'
     needs: binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

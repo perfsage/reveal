@@ -36,6 +36,7 @@
   RV.api = function (url, opts) {
     return fetch(url, opts).then(function (res) {
       if (res.status === 204) return null;
+      if (res.status === 401 && $(".logout-form")) location.assign("/login?next=" + encodeURIComponent(location.pathname + location.search));
       return res.json().catch(function () { return null; }).then(function (body) {
         if (!res.ok) throw apiError(res, body);
         return body;

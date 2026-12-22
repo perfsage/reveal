@@ -5,9 +5,10 @@
 //! compressed JSONL file (capped) and counted by reason.
 
 use crate::model::{FormatKind, RowSink, SampleRef};
+use crate::parse::ingest0;
 use crate::parse::mapped::GenericMapping;
 use crate::parse::{complete_prefix, detect, DetectError, SplitKind};
-use crate::rollup::{Meta, Report, Rollup};
+use crate::rollup::{Meta, Report, Rollup, SpanError};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -40,6 +41,8 @@ pub enum IngestError {
     TooLargeForFormat { format: &'static str, limit: usize },
     #[error("ingest cancelled")]
     Cancelled,
+    #[error(transparent)]
+    Span(#[from] SpanError),
 }
 
 fn io_err(what: &str) -> impl FnOnce(io::Error) -> IngestError + '_ {
@@ -87,7 +90,16 @@ pub struct Progress {
 pub struct IngestOutput {
     pub report: Report,
     pub quarantine_file: Option<PathBuf>,
+    /// One line per kind of rejected row or dropped value, with a count and the first example.
+    pub warnings: Vec<String>,
+    /// The Run Context in a `perfsage.ingest/0` header, as written.
+    pub run_context: Option<String>,
 }
+
+/// Earliest accepted request start: 2000-01-01T00:00:00Z.
+pub const EARLIEST_START_MS: i64 = 946_684_800_000;
+/// How far past the current time a request may start or end.
+const LATEST_AHEAD_MS: i64 = 366 * 86_400_000;
 
 struct QuarantineFile {
     enc: zstd::stream::write::Encoder<'static, BufWriter<File>>,
@@ -98,12 +110,17 @@ struct Shared {
     rejected: AtomicU64,
     stored: AtomicU64,
     quarantine: Mutex<Option<QuarantineFile>>,
+    /// Latest accepted request start or end (now plus [`LATEST_AHEAD_MS`]).
+    latest_ms: i64,
+    /// The first full message per reject or note key.
+    examples: Mutex<HashMap<String, String>>,
 }
 
 #[derive(Default)]
 struct QBuf {
     lines: Vec<u8>,
     reasons: HashMap<String, u64>,
+    notes: HashMap<String, u64>,
 }
 
 struct WorkerSink<'a> {
@@ -133,24 +150,84 @@ fn push_json_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
+fn iso(ms: i64) -> String {
+    // Years 1 to 9999; anything else has no ISO 8601 form.
+    if !(-62_135_596_800_000..=253_402_300_799_999).contains(&ms) {
+        return "beyond year 9999 or before year 1".into();
+    }
+    let mut out = Vec::with_capacity(24);
+    crate::timeutil::push_iso_ms(&mut out, ms);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Counts `key` in `counts`; the first occurrence also records `message` as the example.
+fn count(counts: &mut HashMap<String, u64>, shared: &Shared, message: &str) {
+    let key = message.split(':').next().unwrap_or(message);
+    match counts.get_mut(key) {
+        Some(c) => *c += 1,
+        None => {
+            counts.insert(key.to_string(), 1);
+            if let Ok(mut ex) = shared.examples.lock() {
+                ex.entry(key.to_string()).or_insert_with(|| message.to_string());
+            }
+        }
+    }
+}
+
+impl WorkerSink<'_> {
+    /// Why a request cannot be placed on the timeline, if it cannot.
+    fn implausible(&self, s: &SampleRef<'_>) -> Option<String> {
+        let latest = self.shared.latest_ms;
+        if s.ts_ms < EARLIEST_START_MS || s.ts_ms > latest {
+            let range = format!("{}..{}", iso(EARLIEST_START_MS), iso(latest));
+            return Some(format!(
+                "start time out of range: {} ms ({}) is outside {range} (label {:?})",
+                s.ts_ms,
+                iso(s.ts_ms),
+                s.label
+            ));
+        }
+        match s.ts_ms.checked_add(s.elapsed) {
+            Some(end) if end <= latest => None,
+            _ => Some(format!(
+                "end time out of range: start {} ms + elapsed {} ms ends after {} (label {:?})",
+                s.ts_ms,
+                s.elapsed,
+                iso(latest),
+                s.label
+            )),
+        }
+    }
+
+    fn reject_sample(&mut self, reason: &str, s: &SampleRef<'_>) {
+        let raw = format!("ts={} elapsed={} label={}", s.ts_ms, s.elapsed, s.label);
+        self.reject(reason, raw.as_bytes());
+    }
+}
+
 impl RowSink for WorkerSink<'_> {
     #[inline]
     fn sample(&mut self, s: &SampleRef<'_>) {
+        if let Some(reason) = self.implausible(s) {
+            self.reject_sample(&reason, s);
+            return;
+        }
         for _ in 0..s.weight.max(1) {
-            self.rollup.add(s);
+            if let Err(e) = self.rollup.add(s) {
+                self.reject_sample(&format!("start time out of range: {e}"), s);
+                return;
+            }
         }
         self.rows += u64::from(s.weight.max(1));
     }
 
+    fn note(&mut self, what: &str, _raw: &[u8]) {
+        count(&mut self.q.notes, self.shared, what);
+    }
+
     fn reject(&mut self, reason: &str, raw: &[u8]) {
         self.rejected += 1;
-        let key = reason.split(':').next().unwrap_or(reason);
-        match self.q.reasons.get_mut(key) {
-            Some(c) => *c += 1,
-            None => {
-                self.q.reasons.insert(key.to_string(), 1);
-            }
-        }
+        count(&mut self.q.reasons, self.shared, reason);
         if self.shared.stored.fetch_add(1, Ordering::Relaxed) < QUARANTINE_ROW_CAP {
             let cut = raw.len().min(QUARANTINE_RAW_BYTES);
             self.q.lines.extend_from_slice(b"{\"reason\":");
@@ -234,6 +311,7 @@ pub fn ingest_reader(
     let det = detect(&head, opts.forced, opts.mapping.as_ref())?;
     let kind = det.parser.split_kind();
     let parser = &det.parser;
+    let mut header_warning: Option<String> = None;
 
     let quarantine = match &opts.quarantine_path {
         Some(p) => {
@@ -247,11 +325,23 @@ pub fn ingest_reader(
         }
         None => None,
     };
+    let run_context = match det.kind {
+        FormatKind::PerfsageIngest => ingest0::header_run_context(&head).unwrap_or_else(|e| {
+            header_warning = Some(format!("{src}: ignoring the header's Run Context: {e}"));
+            None
+        }),
+        _ => None,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
     let shared = Shared {
         rows: AtomicU64::new(0),
         rejected: AtomicU64::new(0),
         stored: AtomicU64::new(0),
         quarantine: Mutex::new(quarantine),
+        latest_ms: now_ms.saturating_add(LATEST_AHEAD_MS),
+        examples: Mutex::new(HashMap::new()),
     };
 
     let workers = if kind == SplitKind::Whole { 1 } else { opts.threads.max(1) };
@@ -260,7 +350,8 @@ pub fn ingest_reader(
     let mut buf: Vec<u8> = head.split_off(det.header_len.min(head.len()));
     let mut read_err: Option<IngestError> = None;
 
-    let results: Vec<(Rollup, HashMap<String, u64>)> = std::thread::scope(|scope| {
+    type Counts = HashMap<String, u64>;
+    let results: Vec<(Rollup, Counts, Counts)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|w| {
                 let rx = rx.clone();
@@ -268,6 +359,7 @@ pub fn ingest_reader(
                 scope.spawn(move || {
                     let mut rollup = Rollup::new(w as u64 + 1);
                     let mut reasons: HashMap<String, u64> = HashMap::new();
+                    let mut notes: HashMap<String, u64> = HashMap::new();
                     while let Ok(block) = rx.recv() {
                         let mut q = QBuf::default();
                         let mut sink =
@@ -279,6 +371,9 @@ pub fn ingest_reader(
                         for (k, v) in q.reasons {
                             *reasons.entry(k).or_insert(0) += v;
                         }
+                        for (k, v) in q.notes {
+                            *notes.entry(k).or_insert(0) += v;
+                        }
                         if !q.lines.is_empty() {
                             if let Ok(mut guard) = shared.quarantine.lock() {
                                 if let Some(f) = guard.as_mut() {
@@ -287,7 +382,7 @@ pub fn ingest_reader(
                             }
                         }
                     }
-                    (rollup, reasons)
+                    (rollup, reasons, notes)
                 })
             })
             .collect();
@@ -355,27 +450,47 @@ pub fn ingest_reader(
     };
 
     let mut reasons: HashMap<String, u64> = HashMap::new();
+    let mut notes: HashMap<String, u64> = HashMap::new();
     let mut acc: Option<Rollup> = None;
-    for (r, rs) in results {
+    for (r, rs, ns) in results {
         for (k, v) in rs {
             *reasons.entry(k).or_insert(0) += v;
         }
+        for (k, v) in ns {
+            *notes.entry(k).or_insert(0) += v;
+        }
         match acc.as_mut() {
-            Some(a) => a.merge(r),
+            Some(a) => a.merge(r)?,
             None => acc = Some(r),
         }
     }
     let rollup = acc.expect("at least one worker");
     let rejected = shared.rejected.load(Ordering::Relaxed);
+    let examples = shared.examples.into_inner().unwrap_or_default();
+    let example = |key: &str| examples.get(key).map_or_else(|| key.to_string(), String::clone);
+    let by_count = |m: HashMap<String, u64>| {
+        let mut v: Vec<(String, u64)> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    };
+    let reject_reasons = by_count(reasons);
     if rollup.totals.rows == 0 {
-        let mut top: Vec<(String, u64)> = reasons.into_iter().collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let hint =
-            top.first().map(|(r, n)| format!(" Most common reason: {r} ({n} rows).")).unwrap_or_default();
+        let hint = reject_reasons
+            .first()
+            .map(|(r, n)| format!(" Most common reason: {r} ({n} rows), e.g. {}.", example(r)))
+            .unwrap_or_default();
         return Err(IngestError::NoValidSamples { source_name: src, rejected, hint });
     }
-    let mut reject_reasons: Vec<(String, u64)> = reasons.into_iter().collect();
-    reject_reasons.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut warnings: Vec<String> = header_warning.into_iter().collect();
+    warnings.extend(
+        reject_reasons.iter().map(|(r, n)| format!("{} rejected: {}", plural(*n, "row", "rows"), example(r))),
+    );
+    warnings.extend(
+        by_count(notes)
+            .iter()
+            .map(|(k, n)| format!("{} dropped: {}", plural(*n, "value", "values"), example(k))),
+    );
     let meta = Meta {
         tool: det.kind.tool(),
         format: det.kind,
@@ -386,7 +501,7 @@ pub fn ingest_reader(
         ingest_secs: started.elapsed().as_secs_f64(),
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
     };
-    Ok(IngestOutput { report: rollup.finish(meta), quarantine_file })
+    Ok(IngestOutput { report: rollup.finish(meta), quarantine_file, warnings, run_context })
 }
 
 #[cfg(test)]
@@ -440,6 +555,7 @@ mod tests {
             (FormatKind::LocustRequests, 20_000),
             (FormatKind::GatlingLog, 20_000),
             (FormatKind::GenericCsv, 20_000),
+            (FormatKind::PerfsageIngest, 20_000),
         ] {
             let opts = IngestOptions { block_bytes: 256 * 1024, threads: 3, ..Default::default() };
             let out = run(gen_bytes(kind, rows), opts).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
@@ -495,6 +611,57 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("No valid samples found in 'x.jtl'") && msg.contains("all 2 row(s)"), "{msg}");
         assert!(msg.contains("unparseable timestamp"), "{msg}");
+    }
+
+    fn good_records(n: i64) -> String {
+        (0..n)
+            .map(|i| format!("{{\"t\":{},\"e\":5,\"l\":\"a\",\"s\":true}}\n", 1_700_000_000_000 + i * 1_000))
+            .collect()
+    }
+
+    #[test]
+    fn implausible_start_and_end_times_are_rejected_and_reported_with_an_example() {
+        for (bad, reason) in [
+            (r#"{"t":0,"e":5,"l":"Z","s":true}"#, "start time out of range"),
+            (r#"{"t":-5,"e":5,"l":"Z","s":true}"#, "start time out of range"),
+            (r#"{"t":4102444800000,"e":5,"l":"Z","s":true}"#, "start time out of range"),
+            (
+                r#"{"t":9223372036854775807,"e":9223372036854775807,"l":"Z","s":true}"#,
+                "end time out of range",
+            ),
+            (r#"{"t":1700000000000,"e":9223372036854775807,"l":"Z","s":true}"#, "end time out of range"),
+            (r#"{"t":1700000000000,"e":100000000000000,"l":"Z","s":true}"#, "end time out of range"),
+        ] {
+            let out = run(format!("{}{bad}\n", good_records(50)).into_bytes(), IngestOptions::default())
+                .unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert_eq!((out.report.totals.rows, out.report.meta.rejected), (50, 1), "{bad}");
+            assert_eq!(out.report.meta.reject_reasons, vec![(reason.to_string(), 1)], "{bad}");
+            assert!(out.report.global.len() < 100, "{bad}: {} buckets", out.report.global.len());
+            let w = out.warnings.join("\n");
+            assert!(w.contains(&format!("1 row rejected: {reason}")), "{bad}: {w}");
+        }
+    }
+
+    #[test]
+    fn a_jtl_row_stamped_at_the_epoch_is_rejected_not_bucketed() {
+        let mut data = String::from("timeStamp,elapsed,label,responseCode,success\n");
+        for i in 0..100i64 {
+            data.push_str(&format!("{},5,ok,200,true\n", 1_700_000_000_000 + i * 1_000));
+        }
+        data.push_str("0,5,epoch,200,true\n");
+        let out = run(data.into_bytes(), IngestOptions::default()).unwrap();
+        assert_eq!((out.report.totals.rows, out.report.meta.rejected), (100, 1));
+        assert!(out.report.global.len() < 100);
+        assert!(out.warnings.join("\n").contains("1970-01-01T00:00:00.000Z"), "{:?}", out.warnings);
+    }
+
+    #[test]
+    fn when_every_row_is_out_of_range_the_error_gives_an_example() {
+        let err = run(b"{\"t\":5,\"e\":5,\"l\":\"Z\",\"s\":true}\n".to_vec(), IngestOptions::default())
+            .err()
+            .unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("start time out of range") && msg.contains("5 ms"), "{msg}");
     }
 
     #[test]

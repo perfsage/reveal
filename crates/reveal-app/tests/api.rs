@@ -30,6 +30,11 @@ async fn harness_chrome(max_upload: u64, chrome_bin: Option<&str>) -> Harness {
         host: "127.0.0.1".into(),
         port: 0,
         chrome_bin: chrome_bin.map(Into::into),
+        admin_password: None,
+        trusted_user_header: None,
+        insecure_no_auth: false,
+        allowed_hosts: Vec::new(),
+        trusted_proxy: false,
     };
     let st = build_state(settings).await.unwrap();
     Harness { app: router(st), _dir: dir }
@@ -61,7 +66,8 @@ impl Resp {
 }
 
 impl Harness {
-    async fn send(&self, req: Request<Body>) -> Resp {
+    async fn send(&self, mut req: Request<Body>) -> Resp {
+        req.headers_mut().entry("host").or_insert_with(|| "localhost".parse().unwrap());
         let res = self.app.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
@@ -87,21 +93,42 @@ impl Harness {
         self.send(req).await
     }
     async fn upload(&self, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        self.upload_to("/api/uploads/upload", filename, content, fields).await
+    }
+    async fn upload_to(&self, uri: &str, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        self.multipart(uri, filename, content, fields, &[]).await
+    }
+    /// Like `upload`, with the text fields after the file part.
+    async fn upload_to_trailing(&self, filename: &str, content: &[u8], fields: &[(&str, &str)]) -> Resp {
+        self.multipart("/api/uploads/upload", filename, content, &[], fields).await
+    }
+    async fn multipart(
+        &self,
+        uri: &str,
+        filename: &str,
+        content: &[u8],
+        before: &[(&str, &str)],
+        after: &[(&str, &str)],
+    ) -> Resp {
         let boundary = "XBOUNDARYX";
+        let part = |k: &str, v: &str| {
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+        };
         let mut body: Vec<u8> = Vec::new();
-        for (k, v) in fields {
-            body.extend_from_slice(
-                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
-                    .as_bytes(),
-            );
+        for (k, v) in before {
+            body.extend_from_slice(part(k, v).as_bytes());
         }
         body.extend_from_slice(
             format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
                 .as_bytes(),
         );
         body.extend_from_slice(content);
-        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let req = Request::post("/api/uploads/upload")
+        body.extend_from_slice(b"\r\n");
+        for (k, v) in after {
+            body.extend_from_slice(part(k, v).as_bytes());
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let req = Request::post(uri)
             .header("content-type", format!("multipart/form-data; boundary={boundary}"))
             .body(Body::from(body))
             .unwrap();
@@ -463,8 +490,8 @@ async fn pages_render_for_every_report_state() {
 #[tokio::test]
 async fn static_assets_are_cached_and_unknown_routes_are_404() {
     let h = harness().await;
-    let first =
-        h.app.clone().oneshot(Request::get("/static/app.js").body(Body::empty()).unwrap()).await.unwrap();
+    let request = Request::get("/static/app.js").header("host", "localhost").body(Body::empty()).unwrap();
+    let first = h.app.clone().oneshot(request).await.unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     assert!(first.headers()["content-type"].to_str().unwrap().contains("javascript"));
     let etag = first.headers()["etag"].to_str().unwrap().to_string();
@@ -580,4 +607,587 @@ async fn pdf_export_renders_with_a_real_browser_when_one_is_installed() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.body.starts_with(b"%PDF-"), "not a PDF: {:?}", &r.body[..r.body.len().min(16)]);
     assert!(r.body.len() > 20_000, "suspiciously small PDF: {} bytes", r.body.len());
+}
+
+const CONTEXT: &str = r#"{"schema":"perfsage.run-context/1.0","run_id":"ctx-1","project":"checkout","scenario":"from-context",  "release":{"version":"1.4.3","source":"probe"},"environment":{"name":"lab"},"x_unknown":[1]}"#;
+
+#[tokio::test]
+async fn upload_accepts_metadata_fields_query_parameters_and_run_context() {
+    let h = harness().await;
+    let up = h
+        .upload_to(
+            "/api/uploads/upload?environment=perf-2&branch=from-query",
+            "run.jtl",
+            &jtl(800),
+            &[
+                ("run_context", CONTEXT),
+                ("scenario", "peak"),
+                ("tags", r#"{"nightly":"yes"}"#),
+                ("git_sha", ""),
+            ],
+        )
+        .await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+    let id = up.json()["report_id"].as_str().unwrap().to_string();
+    h.finish(up.json()["job_id"].as_str().unwrap()).await;
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!(m["project"], "checkout");
+    assert_eq!(m["scenario"], "peak", "explicit fields beat the run context");
+    assert_eq!(m["environment"], "perf-2", "query parameters beat the run context");
+    assert_eq!(m["branch"], "from-query");
+    assert_eq!(m["release_version"], "1.4.3");
+    assert_eq!(m["run_id"], "ctx-1");
+    assert_eq!(m["git_sha"], Value::Null);
+    assert_eq!(m["tags"], json!({"nightly": "yes"}));
+    assert_eq!(m["run_context_json"], CONTEXT, "stored verbatim");
+    assert_eq!(m["field_sources"]["scenario"], "flag");
+    assert_eq!(m["field_sources"]["release.version"], "probe");
+    assert_eq!(m["field_sources"]["ci.branch"], "flag");
+    assert_eq!(m["field_sources"].get("project"), None, "the document does not say");
+    let rep = h.get(&format!("/api/reports/{id}")).await.json();
+    assert_eq!((rep["project"].as_str(), rep["release_version"].as_str()), (Some("checkout"), Some("1.4.3")));
+}
+
+#[tokio::test]
+async fn metadata_after_the_file_part_is_applied_and_validated() {
+    let h = harness().await;
+    let up = h.upload_to_trailing("run.jtl", &jtl(500), &[("project", "late")]).await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+    let id = up.json()["report_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/api/reports/{id}/metadata")).await.json()["project"], "late");
+
+    let bad = h.upload_to_trailing("run.jtl", &jtl(500), &[("tags", "[1]")]).await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
+    assert_eq!(h.get("/api/reports").await.json()["total"], 1, "the rejected upload leaves no report");
+}
+
+#[tokio::test]
+async fn invalid_metadata_is_422_and_duplicate_run_ids_are_409() {
+    let h = harness().await;
+    let long = "x".repeat(300);
+    for fields in [
+        [("project", long.as_str())],
+        [("tags", r#"{"a":1}"#)],
+        [("run_context", "[]")],
+        [("ci_build_url", "javascript:x")],
+    ] {
+        let r = h.upload("run.jtl", &jtl(300), &fields).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{fields:?}: {}", r.text());
+        assert!(r.json()["detail"].as_str().unwrap().starts_with("invalid "), "{}", r.text());
+    }
+    assert_eq!(h.get("/api/reports").await.json()["total"], 0);
+
+    let first = h.upload("run.jtl", &jtl(300), &[("run_id", "same")]).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.text());
+    let second = h.upload("run.jtl", &jtl(300), &[("run_id", "same")]).await;
+    assert_eq!(second.status, StatusCode::CONFLICT, "{}", second.text());
+    assert!(second.text().contains("same"));
+    assert_eq!(h.get("/api/reports").await.json()["total"], 1);
+
+    let junk = h.upload("junk.csv", b"foo,bar,baz\n1,2,3\n", &[("run_id", "retry")]).await;
+    assert_eq!(junk.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", junk.text());
+    let retry = h.upload("run.jtl", &jtl(300), &[("run_id", "retry")]).await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "a failed report releases its run_id: {}", retry.text());
+}
+
+#[tokio::test]
+async fn paste_and_chunked_sessions_accept_metadata() {
+    let h = harness().await;
+    let csv = String::from_utf8(jtl(300)).unwrap();
+    let enc: String = csv.bytes().map(|b| format!("%{b:02X}")).collect();
+    let r = h.form("/api/uploads/paste?environment=lab", &format!("content={enc}&project=pasted")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let id = r.json()["report_id"].as_str().unwrap().to_string();
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!((m["project"].as_str(), m["environment"].as_str()), (Some("pasted"), Some("lab")));
+
+    let s = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions?branch=main",
+            json!({"filename": "w.jtl", "size": 10, "scenario": "soak", "tags": {"a": "b"},
+                   "run_context": {"schema": "perfsage.run-context/1.0", "run_id": "s-1", "project": "chunked"}}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.text());
+    let id = s.json()["report_id"].as_str().unwrap().to_string();
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!((m["project"].as_str(), m["scenario"].as_str()), (Some("chunked"), Some("soak")));
+    assert_eq!((m["branch"].as_str(), &m["tags"]), (Some("main"), &json!({"a": "b"})));
+    let bad = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "w.jtl", "size": 10, "tags": [1]}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
+}
+
+#[tokio::test]
+async fn metadata_patch_is_partial_and_marked_manual() {
+    let h = harness().await;
+    let up = h.upload("run.jtl", &jtl(400), &[("project", "p"), ("release_version", "1")]).await.json();
+    let id = up["report_id"].as_str().unwrap().to_string();
+    h.finish(up["job_id"].as_str().unwrap()).await;
+    let uri = format!("/api/reports/{id}/metadata");
+
+    let r = h
+        .json_req(
+            Method::PATCH,
+            &uri,
+            json!({"release_version": "2", "environment": "lab", "tags": {"t": "1"}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let m = r.json();
+    assert_eq!((m["project"].as_str(), m["release_version"].as_str()), (Some("p"), Some("2")));
+    assert_eq!(m["field_sources"]["release.version"], "manual");
+    assert_eq!(m["field_sources"]["project"], "flag", "untouched fields keep their source");
+
+    let cleared = h.json_req(Method::PATCH, &uri, json!({"project": null, "tags": null})).await.json();
+    assert_eq!(cleared["project"], Value::Null);
+    assert_eq!(cleared["tags"], json!({}));
+    assert_eq!(cleared["release_version"], "2");
+
+    for bad in [json!({"colour": "red"}), json!({"project": 5}), json!({"tags": {"a": 1}}), json!([1])] {
+        let r = h.json_req(Method::PATCH, &uri, bad.clone()).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", r.text());
+    }
+    assert_eq!(
+        h.json_req(Method::PATCH, "/api/reports/nope/metadata", json!({})).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(h.get("/api/reports/nope/metadata").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn report_list_filters_by_project_scenario_and_environment() {
+    let h = harness().await;
+    for (p, s, e) in [("a", "s1", "lab"), ("a", "s2", "prod"), ("b", "s1", "lab")] {
+        let r = h.upload("run.jtl", &jtl(300), &[("project", p), ("scenario", s), ("environment", e)]).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    }
+    for (query, total) in [
+        ("project=a", 2),
+        ("project=a&scenario=s1", 1),
+        ("environment=lab", 2),
+        ("project=b&environment=prod", 0),
+        ("project=", 3),
+    ] {
+        let v = h.get(&format!("/api/reports?{query}")).await.json();
+        assert_eq!(v["total"], total, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn pages_show_run_metadata_and_the_edit_form_patches_it() {
+    let h = harness().await;
+    let up = h
+        .upload(
+            "run.jtl",
+            &jtl(600),
+            &[
+                ("project", "check<out"),
+                ("scenario", "peak"),
+                ("release_version", "1.4.3"),
+                ("environment", "perf-lab"),
+                ("ci_build_url", "https://ci.example/7"),
+                ("tags", r#"{"nightly":"yes"}"#),
+            ],
+        )
+        .await
+        .json();
+    let id = up["report_id"].as_str().unwrap().to_string();
+    h.finish(up["job_id"].as_str().unwrap()).await;
+
+    let page = h.get(&format!("/reports/{id}")).await.text();
+    for needle in
+        ["check&lt;out", "peak", "1.4.3", "perf-lab", "nightly", "https:&#x2f;&#x2f;ci.example&#x2f;7"]
+    {
+        assert!(page.contains(needle), "report page lacks {needle}");
+    }
+    assert!(page.contains(&format!("hx-patch=\"/api/reports/{id}/metadata\"")));
+
+    let list = h.get("/reports?environment=perf-lab").await.text();
+    for needle in ["Project / scenario", "Release / env", "check&lt;out", "1.4.3", "perf-lab"] {
+        assert!(list.contains(needle), "list lacks {needle}");
+    }
+    assert!(list.contains("environment=perf-lab&sort=name"), "sort links keep the filters: {list}");
+
+    let hx = |body: &str| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/api/reports/{id}/metadata"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("HX-Request", "true")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let ok = h
+        .send(hx("project=check%3Cout&release_version=2.0.0&scenario=&tags=%7B%22nightly%22%3A%22yes%22%7D"))
+        .await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+    assert!(ok.text().starts_with("<div id=\"run-meta\""), "{}", ok.text());
+    assert!(ok.text().contains("2.0.0") && ok.text().contains("Saved"));
+    let m = h.get(&format!("/api/reports/{id}/metadata")).await.json();
+    assert_eq!(m["field_sources"]["release.version"], "manual");
+    assert_eq!(m["field_sources"]["project"], "flag", "unchanged form fields keep their source");
+    assert_eq!(m["field_sources"]["tags"], "flag");
+    assert_eq!(m["scenario"], Value::Null);
+
+    let rejected = h.send(hx("project=NOT-SAVED&release_version=9.9.9&tags=oops")).await.text();
+    let chips = rejected.split("<details").next().unwrap();
+    assert!(chips.contains("check&lt;out") && chips.contains("2.0.0"), "chips show saved values: {chips}");
+    assert!(!chips.contains("NOT-SAVED") && !chips.contains("9.9.9"), "{chips}");
+    assert!(rejected.contains("value=\"NOT-SAVED\""), "the form keeps what was typed");
+
+    let bad = h.send(hx("tags=oops")).await;
+    assert_eq!(bad.status, StatusCode::OK, "htmx needs a 200 to swap: {}", bad.text());
+    assert!(bad.text().contains("invalid tags") && bad.text().contains("oops"), "{}", bad.text());
+}
+
+/// Stored metadata re-expressed as a Run Context must satisfy the contract's `field_sources`.
+#[tokio::test]
+async fn stored_metadata_maps_back_to_a_conforming_run_context() {
+    let h = harness().await;
+    let up = h
+        .upload_to(
+            "/api/uploads/upload?environment=lab",
+            "run.jtl",
+            &jtl(400),
+            &[("run_context", CONTEXT), ("git_sha", "abc"), ("tags", r#"{"a":"b"}"#)],
+        )
+        .await
+        .json();
+    let id = up["report_id"].as_str().unwrap().to_string();
+    h.finish(up["job_id"].as_str().unwrap()).await;
+    let uri = format!("/api/reports/{id}/metadata");
+    h.json_req(Method::PATCH, &uri, json!({"ci_build_url": "https://ci/9", "branch": "main"})).await;
+    let stored = h.get(&uri).await.json();
+
+    let mut doc = json!({"schema": "perfsage.run-context/1.0"});
+    for (column, path) in reveal_engine::run::CONTEXT_PATHS {
+        if !stored[column].is_null() {
+            let pointer = path.split('.').fold(&mut doc, |node, key| &mut node[key]);
+            *pointer = stored[column].clone();
+        }
+    }
+    doc["tags"] = stored["tags"].clone();
+    doc["field_sources"] = stored["field_sources"].clone();
+
+    let allowed = ["probe", "ci", "signalpilot", "manual", "flag", "derived"];
+    let sources = doc["field_sources"].as_object().unwrap();
+    assert!(sources.len() >= 5, "{sources:?}");
+    for (path, source) in sources {
+        assert!(allowed.contains(&source.as_str().unwrap()), "{path}: {source}");
+        let pointer = format!("/{}", path.replace('.', "/"));
+        assert!(doc.pointer(&pointer).is_some(), "{path} does not name a field of {doc}");
+    }
+    assert_eq!(sources["environment.name"], "flag");
+    assert_eq!(sources["ci.url"], "manual");
+    assert_eq!(sources["release.git_sha"], "flag");
+}
+
+impl Harness {
+    /// A ready report of `project`/`scenario`/`environment`, with an optional CI gate.
+    async fn run_of(&self, name: &str, triple: (&str, &str, &str), gate: Option<&str>) -> String {
+        let mut fields =
+            vec![("name", name), ("project", triple.0), ("scenario", triple.1), ("environment", triple.2)];
+        if let Some(g) = gate {
+            fields.push(("gate", g));
+        }
+        let up = self.upload("run.jtl", &jtl(3_000), &fields).await;
+        assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+        let job = self.finish(up.json()["job_id"].as_str().unwrap()).await;
+        assert_eq!(job["status"], "done", "{job}");
+        up.json()["report_id"].as_str().unwrap().to_string()
+    }
+}
+
+const PASSED: &str = r#"{"passed": true, "source": "perfsage.yaml", "slos": []}"#;
+const FAILED: &str =
+    r#"{"passed": false, "source": "perfsage.yaml", "slos": [{"name": "p95", "passed": false}]}"#;
+
+#[tokio::test]
+async fn baseline_is_the_last_passing_run_of_the_same_project_scenario_and_environment() {
+    let h = harness().await;
+    let triple = ("shop", "peak", "staging");
+    let first = h.run_of("first", triple, Some(PASSED)).await;
+    let _failed = h.run_of("failed", triple, Some(FAILED)).await;
+    let _other_env = h.run_of("other env", ("shop", "peak", "prod"), Some(PASSED)).await;
+    let _other_scenario = h.run_of("other scenario", ("shop", "soak", "staging"), Some(PASSED)).await;
+    let strict = h.run_of("strict slo", triple, None).await;
+    let r = h.json_req(Method::PATCH, &format!("/api/reports/{strict}"), json!({"slo": {"p99_ms": 1}})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let latest = h.run_of("latest", triple, Some(PASSED)).await;
+
+    let b = h.get(&format!("/api/reports/{latest}/baseline")).await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.text());
+    let b = b.json();
+    assert_eq!(b["baseline"]["id"], first.as_str(), "{b}");
+    assert_eq!(b["baseline"]["passed_by"], "gate");
+    assert_eq!(b["criteria"], json!({"project": "shop", "scenario": "peak", "environment": "staging"}));
+    assert_eq!(b["comparison"]["overall"].as_array().unwrap().len(), 7);
+    assert!(b["comparison"]["summary"]["regressions"].is_u64());
+    assert_eq!(b["reason"], Value::Null);
+
+    // Without a recorded gate, the server's own SLO check decides.
+    let plain = h.run_of("plain", triple, None).await;
+    let lenient = json!({"slo": {"p90_ms": 1e6, "p99_ms": 1e6, "error_rate_pct": 50}});
+    let r = h.json_req(Method::PATCH, &format!("/api/reports/{plain}"), lenient).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let b = h.get(&format!("/api/reports/{plain}/baseline")).await.json();
+    assert_eq!(b["baseline"]["id"], latest.as_str());
+    let after_plain = h.run_of("after plain", triple, Some(FAILED)).await;
+    let b = h.get(&format!("/api/reports/{after_plain}/baseline")).await.json();
+    assert_eq!(b["baseline"]["id"], plain.as_str(), "{b}");
+    assert_eq!(b["baseline"]["passed_by"], "slo");
+
+    let none = h.get(&format!("/api/reports/{first}/baseline")).await.json();
+    assert_eq!(none["baseline"], Value::Null);
+    assert_eq!(none["comparison"], Value::Null);
+    let reason = none["reason"].as_str().unwrap();
+    assert!(reason.contains("no earlier passing run") && reason.contains("shop"), "{reason}");
+
+    let bare = h.ready_report(500).await;
+    let none = h.get(&format!("/api/reports/{bare}/baseline")).await.json();
+    assert!(none["reason"].as_str().unwrap().contains("project"), "{none}");
+    assert_eq!(h.get("/api/reports/missing/baseline").await.status, StatusCode::NOT_FOUND);
+
+    // The recorded gate is part of the report.
+    let rep = h.get(&format!("/api/reports/{first}")).await.json();
+    assert_eq!(rep["gate"]["passed"], true, "{rep}");
+
+    // UI: the report page loads the baseline panel, the compare page preselects it.
+    let page = h.get(&format!("/reports/{latest}")).await.text();
+    assert!(page.contains(&format!("/reports/{latest}/baseline")), "report page links the baseline panel");
+    let panel = h.get(&format!("/reports/{latest}/baseline")).await;
+    assert_eq!(panel.status, StatusCode::OK);
+    let panel = panel.text();
+    assert!(
+        panel.contains("first") && panel.contains(&format!("/compare?a={first}&amp;b={latest}")),
+        "{panel}"
+    );
+    let none_panel = h.get(&format!("/reports/{first}/baseline")).await.text();
+    assert!(none_panel.contains("no earlier passing run"), "{none_panel}");
+    let cmp = h.get(&format!("/compare?b={latest}")).await.text();
+    assert!(cmp.contains(&format!("<option value=\"{first}\" selected>")), "baseline preselected as A");
+}
+
+#[tokio::test]
+async fn gate_must_be_a_json_object_with_a_boolean_passed() {
+    let h = harness().await;
+    for bad in ["[1]", r#"{"passed": "yes"}"#, "{}", "not json"] {
+        let up = h.upload("run.jtl", &jtl(300), &[("gate", bad)]).await;
+        assert_eq!(up.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {}", up.text());
+        assert!(up.json()["detail"].as_str().unwrap().contains("gate"), "{}", up.text());
+    }
+    let late = h.upload_to_trailing("run.jtl", &jtl(300), &[("gate", PASSED)]).await;
+    assert_eq!(late.status, StatusCode::ACCEPTED, "{}", late.text());
+    let id = late.json()["report_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/api/reports/{id}")).await.json()["gate"]["source"], "perfsage.yaml");
+
+    let data = jtl(300);
+    let s = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "s.jtl", "size": data.len(), "gate": {"passed": false, "source": "flags"}}),
+        )
+        .await;
+    assert_eq!(s.status, StatusCode::CREATED, "{}", s.text());
+    let id = s.json()["report_id"].as_str().unwrap().to_string();
+    assert_eq!(h.get(&format!("/api/reports/{id}")).await.json()["gate"]["passed"], false);
+    let bad = h
+        .json_req(
+            Method::POST,
+            "/api/uploads/sessions",
+            json!({"filename": "s.jtl", "size": 10, "gate": true}),
+        )
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", bad.text());
+}
+
+#[tokio::test]
+async fn the_report_page_creates_lists_and_revokes_share_links() {
+    let h = harness().await;
+    let id = h.ready_report(1_000).await;
+    let page = h.get(&format!("/reports/{id}")).await.text();
+    assert!(page.contains(&format!("hx-get=\"/reports/{id}/shares\"")), "share panel is loaded");
+    let panel = h.get(&format!("/reports/{id}/shares")).await;
+    assert_eq!(panel.status, StatusCode::OK);
+    assert!(panel.text().contains("No share links yet"), "{}", panel.text());
+
+    let req = Request::post(format!("/api/reports/{id}/shares"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("HX-Request", "true")
+        .body(Body::from("expires_in_hours=24"))
+        .unwrap();
+    let made = h.send(req).await;
+    assert_eq!(made.status, StatusCode::OK, "htmx swaps a 200: {}", made.text());
+    let html = made.text().replace("&#x2f;", "/");
+    assert!(html.contains("data-share-path=\"/s/rvs_") && html.contains("shown once"), "{html}");
+    let list = h.get(&format!("/api/reports/{id}/shares")).await.json();
+    let share_id = list["items"][0]["id"].as_str().unwrap().to_string();
+    assert!(html.contains(&format!("hx-delete=\"/api/reports/{id}/shares/{share_id}\"")), "{html}");
+
+    let req = Request::delete(format!("/api/reports/{id}/shares/{share_id}"))
+        .header("HX-Request", "true")
+        .body(Body::empty())
+        .unwrap();
+    let revoked = h.send(req).await;
+    assert_eq!(revoked.status, StatusCode::OK);
+    assert!(revoked.text().contains("Revoked") && !revoked.text().contains("/s/rvs_"), "{}", revoked.text());
+
+    let bad = Request::post(format!("/api/reports/{id}/shares"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("HX-Request", "true")
+        .body(Body::from("expires_in_hours=99999"))
+        .unwrap();
+    let bad = h.send(bad).await;
+    assert_eq!(bad.status, StatusCode::OK, "htmx needs a 200 to show the error");
+    assert!(bad.text().contains("expires_in_hours"), "{}", bad.text());
+    assert_eq!(h.get("/api/reports/missing/shares").await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_report_page_shows_the_uploaded_ci_gate_next_to_the_server_verdict() {
+    let h = harness().await;
+    let triple = ("shop", "peak", "staging");
+    let breached = r#"{"passed": false, "source": "perfsage.yaml", "slos": [{"name": "p95", "passed": false}, {"name": "errors", "passed": true}], "breaches": ["p95: p95 of all requests is 1702 ms, objective <= 100 ms"]}"#;
+    let failed = h.run_of("failed", triple, Some(breached)).await;
+    let page = h.get(&format!("/reports/{failed}")).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let html = page.text();
+    assert!(html.contains("CI gate breached"), "{html}");
+    assert!(html.contains("1 of 2 SLOs met"), "{html}");
+    assert!(html.contains("objective &lt;= 100 ms"), "breaches are listed, escaped: {html}");
+
+    let passed =
+        h.run_of("passed", triple, Some(r#"{"passed": true, "slos": "not a list", "breaches": 3}"#)).await;
+    let html = h.get(&format!("/reports/{passed}")).await.text();
+    assert!(html.contains("CI gate passed"), "{html}");
+    assert!(!html.contains("SLOs met"), "a malformed slos value is not counted: {html}");
+
+    let none = h.run_of("no gate", triple, None).await;
+    assert!(!h.get(&format!("/reports/{none}")).await.text().contains("CI gate"));
+}
+
+fn ingest_lines(header: Option<&str>, extra: &[&str]) -> Vec<u8> {
+    let mut out = String::new();
+    if let Some(h) = header {
+        out.push_str(h);
+        out.push('\n');
+    }
+    for i in 0..2_000i64 {
+        let ok = if i % 50 == 0 { "false" } else { "true" };
+        out.push_str(&format!(
+            "{{\"t\":{},\"e\":{},\"l\":\"GET /{}\",\"s\":{ok}}}\n",
+            1_700_000_000_000 + i * 50,
+            20 + i % 300,
+            i % 4
+        ));
+    }
+    for line in extra {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+#[tokio::test]
+async fn an_ingest_line_far_from_the_rest_is_rejected_instead_of_exhausting_memory() {
+    let h = harness().await;
+    let far = [
+        r#"{"t":0,"e":5,"l":"Z","s":true}"#,
+        r#"{"t":-5,"e":5,"l":"Z","s":true}"#,
+        r#"{"t":9223372036854775807,"e":9223372036854775807,"l":"Z","s":true}"#,
+    ];
+    let up = h.upload("run.ndjson", &ingest_lines(None, &far), &[]).await;
+    assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+    let ids = up.json();
+    let job = h.finish(ids["job_id"].as_str().unwrap()).await;
+    assert_eq!(job["status"], "done", "{job}");
+    let rep = h.get(&format!("/api/reports/{}", ids["report_id"].as_str().unwrap())).await.json();
+    assert_eq!(
+        (rep["parsed_row_count"].as_i64(), rep["error_row_count"].as_i64()),
+        (Some(2_000), Some(3)),
+        "{rep}"
+    );
+
+    let up = h.upload("bad.ndjson", far[0].as_bytes(), &[]).await;
+    assert_eq!(up.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", up.text());
+    let detail = up.json()["detail"].as_str().unwrap().to_string();
+    assert!(detail.contains("start time out of range") && detail.contains("1970-01-01"), "{detail}");
+}
+
+#[tokio::test]
+async fn an_uploaded_ingest_file_takes_its_run_details_from_the_header_at_lowest_precedence() {
+    let h = harness().await;
+    let header = r#"{"schema":"perfsage.ingest/0","run":{"schema":"perfsage.run-context/1.0","run_id":"RUN-HEADER-1","project":"shop","scenario":"peak","environment":{"name":"staging"},"release":{"version":"1.4.0","source":"flag"}}}"#;
+    let upload = |gate: &'static str, fields: Vec<(&'static str, &'static str)>, run_id: &'static str| {
+        let body = ingest_lines(Some(&header.replace("RUN-HEADER-1", run_id)), &[]);
+        let h = &h;
+        async move {
+            let mut fields = fields;
+            fields.push(("gate", gate));
+            let up = h.upload("run.ndjson", &body, &fields).await;
+            assert_eq!(up.status, StatusCode::ACCEPTED, "{}", up.text());
+            let job = h.finish(up.json()["job_id"].as_str().unwrap()).await;
+            assert_eq!(job["status"], "done", "{job}");
+            up.json()["report_id"].as_str().unwrap().to_string()
+        }
+    };
+    let first = upload(PASSED, vec![], "RUN-HEADER-1").await;
+    let rep = h.get(&format!("/api/reports/{first}")).await.json();
+    assert_eq!(
+        (&rep["project"], &rep["scenario"], &rep["environment"], &rep["release_version"], &rep["run_id"]),
+        (&json!("shop"), &json!("peak"), &json!("staging"), &json!("1.4.0"), &json!("RUN-HEADER-1")),
+        "{rep}"
+    );
+    let second = upload(PASSED, vec![("release_version", "1.5.0")], "RUN-HEADER-2").await;
+    let rep = h.get(&format!("/api/reports/{second}")).await.json();
+    assert_eq!(rep["release_version"], "1.5.0", "an upload field wins over the header: {rep}");
+    assert_eq!(rep["project"], "shop");
+    let b = h.get(&format!("/api/reports/{second}/baseline")).await.json();
+    assert_eq!(b["baseline"]["id"], first.as_str(), "{b}");
+}
+
+#[tokio::test]
+async fn an_unreadable_earlier_run_is_skipped_and_errors_never_show_server_paths() {
+    let h = harness().await;
+    let triple = ("shop", "peak", "staging");
+    let first = h.run_of("first", triple, Some(PASSED)).await;
+    let broken = h.run_of("broken", triple, Some(PASSED)).await;
+    let data = h._dir.path().join("data");
+    std::fs::write(data.join("reports").join(&broken).join("report.rvl"), b"not a bundle").unwrap();
+    let latest = h.run_of("latest", triple, Some(PASSED)).await;
+
+    let b = h.get(&format!("/api/reports/{latest}/baseline")).await;
+    assert_eq!(b.status, StatusCode::OK, "{}", b.text());
+    assert_eq!(b.json()["baseline"]["id"], first.as_str(), "{}", b.text());
+    assert_eq!(h.get(&format!("/reports/{latest}/baseline")).await.status, StatusCode::OK);
+
+    let dir = h._dir.path().display().to_string();
+    for uri in [format!("/api/reports/{broken}/analysis"), format!("/api/reports/{broken}/baseline")] {
+        let r = h.get(&uri).await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {}", r.text());
+        let text = r.text();
+        assert!(!text.contains(&dir) && !text.contains("report.rvl"), "{uri} leaks a path: {text}");
+        assert!(text.contains("server log"), "{uri}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn report_lists_leave_out_the_gate_and_the_card_counts_only_slos_that_passed() {
+    let h = harness().await;
+    let gate = r#"{"passed": false, "slos": [{"name": "a", "passed": "yes"}, {"name": "b", "passed": true}, {"name": "c", "passed": 1}]}"#;
+    let id = h.run_of("gated", ("shop", "peak", "staging"), Some(gate)).await;
+    let list = h.get("/api/reports").await.json();
+    let item = list["items"].as_array().unwrap().iter().find(|i| i["id"] == id.as_str()).unwrap().clone();
+    assert!(item.get("gate").is_none(), "{item}");
+    assert_eq!(h.get(&format!("/api/reports/{id}")).await.json()["gate"]["passed"], false);
+    let html = h.get(&format!("/reports/{id}")).await.text();
+    assert!(html.contains("1 of 3 SLOs met"), "{html}");
 }

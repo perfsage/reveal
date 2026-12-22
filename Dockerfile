@@ -15,12 +15,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 1000 --create-home reveal \
     && mkdir -p /app/data && chown -R reveal:reveal /app
 WORKDIR /app
+# The container listens on all interfaces, so `serve` needs authentication: pass
+# PERFSAGE_ADMIN_PASSWORD (recommended) or, to run open, REVEAL_INSECURE_NO_AUTH=true.
 ENV CHROME_BIN=/usr/bin/chromium \
     DATA_DIR=/app/data \
     DATABASE_URL=/app/data/perfsage.db \
     HOST=0.0.0.0 \
     PORT=8000
-ARG PERFSAGE_VERSION=2.0.0
+ARG PERFSAGE_VERSION=2.1.0
 LABEL org.opencontainers.image.title="PerfSage Reveal" \
       org.opencontainers.image.description="Load-test analysis for JMeter, k6, Locust and Gatling results, streamed from files of 20 GB and more" \
       org.opencontainers.image.source="https://github.com/perfsage/reveal" \

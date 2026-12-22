@@ -274,6 +274,21 @@ table.data-table { width: 100%; border-collapse: collapse; }
 @media (max-width: 800px) { .compare-form { grid-template-columns: 1fr; } }
 .delta { font-variant-numeric: tabular-nums; font-weight: 600; }
 .delta.regressed { color: var(--bad); } .delta.improved { color: var(--ok); } .delta.same { color: var(--muted); }
+.baseline-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; }
+.baseline-head { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+.baseline-head .btn { margin-left: auto; }
+.baseline-deltas { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-top: 0.5rem; }
+.baseline-none { margin: 0; }
+.gate-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; border-left: 4px solid var(--muted); }
+.gate-card.gate-passed { border-left-color: var(--ok); } .gate-card.gate-breached { border-left-color: var(--bad); }
+.gate-card.gate-passed strong { color: var(--ok); } .gate-card.gate-breached strong { color: var(--bad); }
+.gate-breaches { margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.9rem; }
+.shares-card { margin-bottom: 1.25rem; padding: 0.8rem 1rem; }
+.shares-card summary { cursor: pointer; }
+.share-form { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; margin: 0.75rem 0; }
+.share-created p { margin: 0 0 0.5rem; }
+.share-url { display: flex; gap: 0.5rem; }
+.share-url input { flex: 1; min-width: 0; }
 .cmp-summary { display: flex; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
 
 /* toasts */
@@ -281,3 +296,16 @@ table.data-table { width: 100%; border-collapse: collapse; }
 .toast { background: var(--navy); color: #f6f1e7; padding: 0.7rem 1rem; border-radius: 8px; box-shadow: var(--shadow); max-width: 360px; animation: toast-in 0.2s ease-out; }
 .toast.error { background: var(--bad); color: #fff; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* run metadata */
+.run-meta { margin-bottom: 1.25rem; }
+.run-meta .meta-row { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.4rem; }
+.run-meta summary { cursor: pointer; }
+.run-meta-form { margin-top: 0.6rem; }
+.filter-bar input.meta-filter { flex: 0 1 150px; min-width: 110px; }
+
+/* sign in */
+.login-card { max-width: 380px; margin: 3rem auto; }
+.login-card label { margin-bottom: 1rem; }
+.logout-form { margin: 0; }
+.logout-form button { background: transparent; border: 1px solid rgba(255, 255, 255, 0.2); color: inherit; border-radius: 8px; padding: 0.35rem 0.8rem; font: inherit; cursor: pointer; }

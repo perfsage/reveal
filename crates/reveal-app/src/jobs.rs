@@ -7,6 +7,7 @@ use reveal_engine::bundle;
 use reveal_engine::ingest::{auto_decode, ingest_reader, IngestError, IngestOptions, Progress};
 use reveal_engine::model::FormatKind;
 use reveal_engine::parse::mapped::GenericMapping;
+use reveal_engine::run::RunMetadata;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::Read;
@@ -211,33 +212,36 @@ async fn run(
     let rt = tokio::runtime::Handle::current();
     let (db, jid, h2, raw2) = (st.db.clone(), job_id.clone(), handle.clone(), raw.clone());
     let src = source_name.clone();
-    let worker = tokio::task::spawn_blocking(move || -> Result<reveal_engine::rollup::Report, String> {
-        let last_db = Mutex::new(Instant::now() - Duration::from_secs(1));
-        let progress = |p: Progress| {
-            let got = raw2.load(Ordering::Relaxed);
-            let pct = percent(got, total);
-            let rate = if p.elapsed_secs > 0.0 { got as f64 / p.elapsed_secs / 1e6 } else { 0.0 };
-            let msg = format!("{} read · {} rows · {rate:.0} MB/s", human_bytes(got), p.rows);
-            publish(&h2, pct, "parse", &msg);
-            let mut last = last_db.lock().expect("progress throttle poisoned");
-            if last.elapsed() >= Duration::from_secs(1) {
-                *last = Instant::now();
-                let (db, jid) = (db.clone(), jid.clone());
-                rt.spawn(async move {
-                    if let Err(e) = db.update_job_progress(&jid, pct, "parse", &msg).await {
-                        tracing::warn!(job_id = %jid, error = %e, "progress write failed");
-                    }
-                });
-            }
-        };
-        let reader = auto_decode(Box::new(ChannelReader::new(rx, raw.clone(), complete)))
-            .map_err(|e| IngestError::Io { what: src.clone(), source: e }.to_string())?;
-        let out = ingest_reader(reader, opts, &progress).map_err(|e| e.to_string())?;
-        publish(&h2, 96.0, "aggregate", "Saving report…");
-        bundle::save(&out.report, &bundle_path)
-            .map_err(|e| format!("saving {}: {e}", bundle_path.display()))?;
-        Ok(out.report)
-    });
+    let worker =
+        tokio::task::spawn_blocking(move || -> Result<reveal_engine::ingest::IngestOutput, String> {
+            let last_db = Mutex::new(Instant::now() - Duration::from_secs(1));
+            let progress = |p: Progress| {
+                let got = raw2.load(Ordering::Relaxed);
+                let pct = percent(got, total);
+                let rate = if p.elapsed_secs > 0.0 { got as f64 / p.elapsed_secs / 1e6 } else { 0.0 };
+                let msg = format!("{} read · {} rows · {rate:.0} MB/s", human_bytes(got), p.rows);
+                publish(&h2, pct, "parse", &msg);
+                let mut last = last_db.lock().expect("progress throttle poisoned");
+                if last.elapsed() >= Duration::from_secs(1) {
+                    *last = Instant::now();
+                    let (db, jid) = (db.clone(), jid.clone());
+                    rt.spawn(async move {
+                        if let Err(e) = db.update_job_progress(&jid, pct, "parse", &msg).await {
+                            tracing::warn!(job_id = %jid, error = %e, "progress write failed");
+                        }
+                    });
+                }
+            };
+            let reader = auto_decode(Box::new(ChannelReader::new(rx, raw.clone(), complete)))
+                .map_err(|e| IngestError::Io { what: src.clone(), source: e }.to_string())?;
+            let out = ingest_reader(reader, opts, &progress).map_err(|e| e.to_string())?;
+            publish(&h2, 96.0, "aggregate", "Saving report…");
+            bundle::save(&out.report, &bundle_path).map_err(|e| {
+                tracing::error!(path = %bundle_path.display(), error = %e, "saving the report bundle failed");
+                format!("saving the report: {e}")
+            })?;
+            Ok(out)
+        });
 
     let outcome = match worker.await {
         Ok(r) => r,
@@ -245,7 +249,14 @@ async fn run(
     };
     let uploaded = raw_out.load(Ordering::Relaxed);
     match outcome {
-        Ok(report) => {
+        Ok(out) => {
+            for w in &out.warnings {
+                tracing::warn!(%report_id, "{w}");
+            }
+            if let Some(doc) = &out.run_context {
+                apply_header_context(&st, &report_id, doc).await;
+            }
+            let report = out.report;
             let stats = ReportStats {
                 size_bytes: if uploaded > 0 { uploaded } else { report.meta.size_bytes } as i64,
                 row_count: (report.totals.rows + report.meta.rejected) as i64,
@@ -282,6 +293,29 @@ async fn run(
         tokio::time::sleep(Duration::from_secs(120)).await;
         jobs_st.jobs.remove(&jid);
     });
+}
+
+/// Fills the run details an upload left unset from the `perfsage.ingest/0` header's Run
+/// Context; upload fields and metadata already stored win. A rejected header is logged.
+async fn apply_header_context(st: &AppState, report_id: &str, doc: &str) {
+    let stored = match st.db.report(report_id).await {
+        Ok(Some(row)) => row.run_metadata(),
+        Ok(None) => return,
+        Err(e) => Err(e),
+    };
+    let merged = stored.and_then(|stored| {
+        let mut m = RunMetadata::default();
+        m.apply_context(doc, None)?;
+        m.overlay(&stored)?;
+        Ok(m)
+    });
+    let saved = match merged {
+        Ok(m) => st.db.set_run_metadata(report_id, &m).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = saved {
+        tracing::warn!(%report_id, error = %e, "ignoring the Run Context in the perfsage.ingest/0 header");
+    }
 }
 
 async fn fail(st: &AppState, handle: &JobHandle, report_id: &str, job_id: &str, message: &str) {

@@ -117,7 +117,7 @@ impl Sketch {
     }
 
     /// Value at 0-based rank `r` (must be `< total`).
-    fn value_at_rank(&self, r: u64) -> f64 {
+    pub fn value_at_rank(&self, r: u64) -> f64 {
         let mut seen = u64::from(self.zero);
         if r < seen {
             return 0.0;

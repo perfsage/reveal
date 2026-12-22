@@ -1,0 +1,179 @@
+name: action
+
+# Runs the composite action in this repository against a locally built and packaged binary.
+# The `uses: ./` steps download the archives from file:// URLs; downloading over HTTP and
+# uploading to a Reveal server run in one step, because Windows runners stop a step's background
+# processes when the step ends.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  action:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release --locked -p reveal-cli
+      - name: Package
+        run: |
+          version="$(cat VERSION)"
+          echo "REVEAL_VERSION=$version" >>"$GITHUB_ENV"
+          scripts/package.sh "$version" "" "$RUNNER_TEMP/site/ok"
+          mkdir "$RUNNER_TEMP/site/tampered"
+          for f in "$RUNNER_TEMP"/site/ok/reveal-*; do
+            case "$f" in *.sha256) ;; *) cp "$f" "$RUNNER_TEMP/site/tampered/" ;; esac
+          done
+          for f in "$RUNNER_TEMP"/site/ok/*.sha256; do
+            sed 's/^[0-9a-f]\{8\}/00000000/' "$f" >"$RUNNER_TEMP/site/tampered/$(basename "$f")"
+          done
+          if [ "$RUNNER_OS" = Windows ]; then site="file:///$(cygpath -m "$RUNNER_TEMP/site")"; else site="file://$RUNNER_TEMP/site"; fi
+          echo "SITE_URL=$site" >>"$GITHUB_ENV"
+      - name: Test inputs
+        run: |
+          target/release/reveal gen --rows 20000 --seed 7 -o "$RUNNER_TEMP/run.jtl"
+          cat >"$RUNNER_TEMP/pass.yaml" <<'EOF'
+          version: 0.1
+          project: action-test
+          scenarios:
+            - name: smoke
+          slos:
+            - name: errors
+              label: "*"
+              metric: error_rate_pct
+              threshold: 50
+              comparison: lte
+            - name: p95
+              label: "*"
+              metric: p95
+              threshold: 600000
+              comparison: lte
+              percentile_method: nearest-rank
+          EOF
+          sed 's/threshold: 600000/threshold: 1/' "$RUNNER_TEMP/pass.yaml" >"$RUNNER_TEMP/strict.yaml"
+
+      - name: Passing run
+        id: pass
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          config: ${{ runner.temp }}/pass.yaml
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: ${{ env.SITE_URL }}/ok
+          comment: "false"
+      - name: Check the passing run
+        env:
+          VERDICT: ${{ steps.pass.outputs.verdict }}
+          CODE: ${{ steps.pass.outputs.exit-code }}
+          SUMMARY: ${{ steps.pass.outputs.summary }}
+          JUNIT: ${{ steps.pass.outputs.junit }}
+          VERSION: ${{ steps.pass.outputs.version }}
+        run: |
+          [ "$VERDICT" = passed ] || { echo "verdict $VERDICT, expected passed"; exit 1; }
+          [ "$CODE" = 0 ] || { echo "exit code $CODE, expected 0"; exit 1; }
+          [ "$VERSION" = "$REVEAL_VERSION" ] || { echo "ran $VERSION, expected $REVEAL_VERSION"; exit 1; }
+          grep -qF "All 2 SLOs met" "$SUMMARY"
+          grep -qF 'tests="2" failures="0"' "$JUNIT"
+
+      - name: Breaching run
+        id: breach
+        continue-on-error: true
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          config: ${{ runner.temp }}/strict.yaml
+          baseline: ${{ steps.pass.outputs.bundle }}
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: ${{ env.SITE_URL }}/ok
+          comment: "false"
+      - name: Check the breach failed the step
+        env:
+          OUTCOME: ${{ steps.breach.outcome }}
+          VERDICT: ${{ steps.breach.outputs.verdict }}
+          CODE: ${{ steps.breach.outputs.exit-code }}
+          SUMMARY: ${{ steps.breach.outputs.summary }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "outcome $OUTCOME, expected failure"; exit 1; }
+          [ "$VERDICT" = breached ] || { echo "verdict $VERDICT, expected breached"; exit 1; }
+          [ "$CODE" = 2 ] || { echo "exit code $CODE, expected 2"; exit 1; }
+          grep -qF "SLO breached (1 of 2)" "$SUMMARY"
+          grep -qF "Baseline:" "$SUMMARY"
+
+      - name: Tampered checksum
+        id: tampered
+        continue-on-error: true
+        uses: ./
+        with:
+          results: ${{ runner.temp }}/run.jtl
+          version: ${{ env.REVEAL_VERSION }}
+          download-url: ${{ env.SITE_URL }}/tampered
+          comment: "false"
+      - name: Check the tampered archive was refused
+        env:
+          OUTCOME: ${{ steps.tampered.outcome }}
+          VERDICT: ${{ steps.tampered.outputs.verdict }}
+        run: |
+          [ "$OUTCOME" = failure ] || { echo "outcome $OUTCOME, expected failure"; exit 1; }
+          [ -z "$VERDICT" ] || { echo "the tampered binary ran (verdict $VERDICT)"; exit 1; }
+
+      - name: Create a Reveal token
+        env:
+          PERFSAGE_SECRET: action-test-secret-0123456789abcdef
+          DATA_DIR: ${{ runner.temp }}/hub
+          DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
+        run: |
+          mkdir -p "$DATA_DIR"
+          token="$(target/release/reveal token create --name ci --scope ingest)"
+          echo "::add-mask::$token"
+          echo "HUB_TOKEN=$token" >>"$GITHUB_ENV"
+      - name: Download over HTTP, upload twice, get run 1 as the baseline of run 2
+        env:
+          PERFSAGE_SECRET: action-test-secret-0123456789abcdef
+          DATA_DIR: ${{ runner.temp }}/hub
+          DATABASE_URL: ${{ runner.temp }}/hub/reveal.db
+        run: |
+          python -m http.server 18799 --bind 127.0.0.1 --directory "$RUNNER_TEMP/site" >"$RUNNER_TEMP/http.log" 2>&1 &
+          http_pid=$!
+          target/release/reveal serve --host 127.0.0.1 --port 18800 >"$RUNNER_TEMP/hub.log" 2>&1 &
+          hub_pid=$!
+          trap 'kill "$http_pid" "$hub_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 150); do
+            curl -fs http://127.0.0.1:18799/ok/ >/dev/null && curl -fs http://127.0.0.1:18800/healthz >/dev/null && break
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:18799/ok/ >/dev/null
+          curl -fsS http://127.0.0.1:18800/healthz >/dev/null
+
+          # The action's two scripts, with the environment action.yml gives them.
+          GITHUB_OUTPUT="$RUNNER_TEMP/install.out" GITHUB_PATH="$RUNNER_TEMP/install.path" \
+            REVEAL_VERSION="$REVEAL_VERSION" REVEAL_DOWNLOAD_URL=http://127.0.0.1:18799/ok \
+            bash integrations/github/install.sh
+          bin="$(sed -n 's/^path=//p' "$RUNNER_TEMP/install.out")"
+          for n in 1 2; do
+            GITHUB_OUTPUT="$RUNNER_TEMP/up$n.out" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/up$n.md" REVEAL_BIN="$bin" \
+              INPUT_RESULTS="$RUNNER_TEMP/run.jtl" INPUT_CONFIG="$RUNNER_TEMP/pass.yaml" \
+              INPUT_REVEAL_URL=http://127.0.0.1:18800 INPUT_REVEAL_TOKEN="$HUB_TOKEN" INPUT_COMMENT=false \
+              bash integrations/github/run.sh
+            cp "$(sed -n 's/^json=//p' "$RUNNER_TEMP/up$n.out")" "$RUNNER_TEMP/up$n.json"
+          done
+          url1="$(sed -n 's/^report-url=//p' "$RUNNER_TEMP/up1.out")"
+          id1="${url1##*/}"
+          [ -n "$id1" ] || { echo "run 1 has no report URL"; exit 1; }
+          got="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["upload"]["baseline"]["id"])' "$RUNNER_TEMP/up2.json")"
+          [ "$got" = "$id1" ] || { echo "baseline $got, expected $id1"; exit 1; }
+          echo "run 2 was compared with run 1 ($id1)"
+      - name: Server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/hub.log" "$RUNNER_TEMP/http.log" || true

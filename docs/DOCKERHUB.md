@@ -28,8 +28,11 @@ docker run -d \
   -p 8000:8000 \
   -v perfsage-reveal-data:/app/data \
   -e PERFSAGE_SECRET="your-32-char-random-secret-here" \
+  -e PERFSAGE_ADMIN_PASSWORD="choose-a-password" \
   aashu3201/reveal:latest
 ```
+
+From 2.1 the container needs `PERFSAGE_ADMIN_PASSWORD` (recommended) or `REVEAL_INSECURE_NO_AUTH=true`, or it refuses to start.
 
 Open **http://localhost:8000** → upload a results file → explore charts → export HTML or PDF.
 
@@ -40,7 +43,7 @@ Open **http://localhost:8000** → upload a results file → explore charts → 
 | Tag | Description |
 |-----|-------------|
 | `latest` | Latest build from `main` |
-| `2.0.0` | Semver release (see [CHANGELOG](https://github.com/perfsage/reveal/blob/main/CHANGELOG.md)) |
+| `2.1.0` | Semver release (see [CHANGELOG](https://github.com/perfsage/reveal/blob/main/CHANGELOG.md)) |
 | `sha-<commit>` | Immutable build for a specific commit |
 
 ---
@@ -55,6 +58,17 @@ Open **http://localhost:8000** → upload a results file → explore charts → 
 | `MAX_UPLOAD_BYTES` | `68719476736` (64 GiB) | No |
 | `CHROME_BIN` | `/usr/bin/chromium` | No: used for PDF export |
 | `DEBUG` | `false` | No |
+| `PERFSAGE_ADMIN_PASSWORD` | — | **Yes**, unless running open — browser sign-in |
+| `REVEAL_INSECURE_NO_AUTH` | `false` | Set `true` to run without authentication |
+| `REVEAL_TRUSTED_USER_HEADER` | — | No — header set by your SSO proxy |
+| `REVEAL_ALLOWED_HOSTS` | — | **Yes** with an SSO header (public hostname); otherwise restricts an unauthenticated server |
+| `REVEAL_TRUSTED_PROXY` | `false` | No — behind a reverse proxy, rate-limit logins by `X-Forwarded-For` |
+
+`GET`/`HEAD /healthz` answers any `Host` (status and version only), for container and load-balancer health checks.
+
+Running open (`REVEAL_INSECURE_NO_AUTH=true`), even published only on `localhost`, lets any web page you visit reach Reveal through DNS rebinding: also set `REVEAL_ALLOWED_HOSTS=localhost`.
+
+API tokens: `docker exec perfsage-reveal reveal token create --name ci --scope ingest`. See [Securing Reveal](https://github.com/perfsage/reveal#securing-reveal).
 
 ---
 
@@ -72,7 +86,7 @@ Browser (HTMX + ECharts)
 
 **Supported inputs:** JMeter (CSV and XML, 2.x to 5.6), k6 (JSON and CSV), Locust (per-request log and stats history), Gatling `simulation.log`, and any CSV via column mapping. `.gz` and `.zst` are fine.
 
-**Upgrading from 1.x:** `docker run --rm -v perfsage-reveal-data:/app/data aashu3201/reveal:2.0.0 migrate --data-dir /app/data`
+**Upgrading from 1.x:** `docker run --rm -v perfsage-reveal-data:/app/data aashu3201/reveal:2.1.0 migrate --data-dir /app/data`
 
 ---
 
@@ -89,7 +103,7 @@ Browser (HTMX + ECharts)
 ```bash
 git clone https://github.com/perfsage/reveal.git
 cd reveal
-cp .env.example .env   # set PERFSAGE_SECRET
+cp .env.example .env   # set PERFSAGE_SECRET and PERFSAGE_ADMIN_PASSWORD
 docker compose up -d
 ```
 

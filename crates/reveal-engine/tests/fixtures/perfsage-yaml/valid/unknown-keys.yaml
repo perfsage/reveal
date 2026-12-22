@@ -1,0 +1,15 @@
+version: 0.1
+project: checkout
+x_added_later:
+  kept: true
+slos:
+  - name: error-rate
+    label: "*"
+    metric: error_rate_pct
+    threshold: 1
+    comparison: lte
+    x_owner: payments-team
+integrations:
+  reveal:
+    url: https://reveal.example.com
+    x_timeout_s: 5

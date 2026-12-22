@@ -40,6 +40,29 @@ impl<C: Cell> Series<C> {
         self.cells.is_empty()
     }
 
+    /// Buckets the series would span at its width once it also covers `lo_ms..=hi_ms`.
+    pub fn span_with(&self, lo_ms: i64, hi_ms: i64) -> u64 {
+        let w = self.width_ms();
+        let (mut first, mut last) = (lo_ms.div_euclid(w), hi_ms.div_euclid(w));
+        if !self.cells.is_empty() {
+            first = first.min(self.first);
+            last = last.max(self.first + self.cells.len() as i64 - 1);
+        }
+        u64::try_from(i128::from(last) - i128::from(first) + 1).unwrap_or(0)
+    }
+
+    /// Coarsens until covering `lo_ms..=hi_ms` takes at most `max_cells` buckets; `false`
+    /// when even the coarsest width needs more.
+    pub fn fit(&mut self, lo_ms: i64, hi_ms: i64, max_cells: usize) -> bool {
+        while self.span_with(lo_ms, hi_ms) > max_cells as u64 {
+            if self.width_idx as usize + 1 >= LADDER_S.len() {
+                return false;
+            }
+            self.coarsen();
+        }
+        true
+    }
+
     /// Mutable access to the bucket containing `ts_ms`, growing as needed.
     #[inline]
     pub fn cell_mut(&mut self, ts_ms: i64) -> &mut C {
@@ -198,6 +221,18 @@ mod tests {
         a.merge(&b);
         assert_eq!(a.width_ms(), 10_000);
         assert_eq!(a, all);
+    }
+
+    #[test]
+    fn fit_coarsens_until_a_range_fits_or_reports_that_it_cannot() {
+        let mut s = Series::<Count>::new(0);
+        fill(&mut s, &[1_700_000_000_000]);
+        assert_eq!(s.span_with(1_700_000_000_000, 1_700_000_009_999), 10);
+        assert!(s.fit(946_684_800_000, 946_684_800_000, 10_000));
+        assert!(s.span_with(946_684_800_000, 946_684_800_000) <= 10_000);
+        assert_eq!(s.width_ms(), 86_400_000);
+        assert!(!s.fit(i64::MIN, i64::MIN, 10_000), "no width holds the whole i64 range");
+        assert_eq!(total(&s), 1);
     }
 
     #[test]

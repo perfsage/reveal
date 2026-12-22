@@ -4,13 +4,25 @@
 # Usage: scripts/check-binary.sh [path/to/reveal]
 set -euo pipefail
 
-BIN="${1:-target/release/reveal}"
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) EXE=".exe" ;;
+  *) EXE="" ;;
+esac
+BIN="${1:-target/release/reveal$EXE}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 [ -x "$BIN" ] || { echo "check-binary: $BIN not found or not executable" >&2; exit 1; }
 
-if [ "$(uname -s)" = "Darwin" ]; then libs="$(otool -L "$BIN")"; else libs="$(ldd "$BIN")"; fi
+case "$(uname -s)" in
+  Darwin) libs="$(otool -L "$BIN")" ;;
+  MINGW* | MSYS* | CYGWIN*)
+    # A PE file starts with "MZ"; the DLLs it imports are named in its import table.
+    [ "$(head -c 2 "$BIN")" = MZ ] || { echo "check-binary: $BIN is not a Windows executable (no MZ header)" >&2; exit 1; }
+    libs="$(LC_ALL=C grep -aoiE '[a-z0-9_.-]+\.dll' "$BIN" | sort -u)"
+    ;;
+  *) libs="$(ldd "$BIN")" ;;
+esac
 if grep -qiE 'libssl|libcrypto' <<<"$libs"; then
   echo "check-binary: $BIN links OpenSSL, which release users will not have:" >&2
   grep -iE 'libssl|libcrypto' <<<"$libs" >&2

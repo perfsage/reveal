@@ -2,6 +2,7 @@
 
 pub mod csvline;
 pub mod gatling;
+pub mod ingest0;
 pub mod jmeter_xml;
 pub mod k6;
 pub mod locust;
@@ -38,6 +39,7 @@ pub enum Parser {
     K6Csv { delim: u8, cols: K6CsvColsSer },
     Gatling,
     LocustStats { delim: u8, header: Vec<String> },
+    PerfsageIngest,
 }
 
 /// Serializable mirror of [`K6CsvCols`].
@@ -51,7 +53,7 @@ impl Parser {
         match self {
             Parser::Mapped(_) | Parser::K6Csv { .. } => SplitKind::CsvLines,
             Parser::JmeterXml => SplitKind::Xml,
-            Parser::K6Json | Parser::Gatling => SplitKind::PlainLines,
+            Parser::K6Json | Parser::Gatling | Parser::PerfsageIngest => SplitKind::PlainLines,
             Parser::LocustStats { .. } => SplitKind::Whole,
         }
     }
@@ -67,6 +69,7 @@ impl Parser {
                 }
             }
             Parser::Gatling => gatling::parse_block(block, sink),
+            Parser::PerfsageIngest => ingest0::parse_block(block, sink),
             Parser::LocustStats { delim, header } => {
                 if let Some(c) = StatsCols::from_header(header) {
                     locust::parse_stats_history(&c, *delim, block, sink);
@@ -99,6 +102,8 @@ pub enum DetectError {
     Mapping(String),
     #[error("forced format {format} does not match the data: {reason}")]
     Forced { format: &'static str, reason: String },
+    #[error("unsupported ingest schema {0:?}; this build reads perfsage.ingest/0")]
+    UnsupportedSchema(String),
 }
 
 fn mapped_parser(m: MappedCsv) -> Parser {
@@ -169,6 +174,13 @@ pub fn detect(
         FormatKind::GatlingLog => {
             Ok(Detected { kind, parser: Parser::Gatling, header_len: 0, columns: vec![], delimiter: b'\t' })
         }
+        FormatKind::PerfsageIngest => Ok(Detected {
+            kind,
+            parser: Parser::PerfsageIngest,
+            header_len: 0,
+            columns: vec![],
+            delimiter: b',',
+        }),
         _ => {
             let delim =
                 mapping.and_then(|m| m.delimiter).map(|c| c as u8).unwrap_or_else(|| sniff_delimiter(body));
@@ -329,6 +341,11 @@ fn sniff_kind(text: &[u8]) -> Result<FormatKind, DetectError> {
         return Ok(FormatKind::JmeterXml);
     }
     if text.first() == Some(&b'{') {
+        match ingest0::sniff(text) {
+            ingest0::Sniff::Records => return Ok(FormatKind::PerfsageIngest),
+            ingest0::Sniff::Unsupported(schema) => return Err(DetectError::UnsupportedSchema(schema)),
+            ingest0::Sniff::NotIngest => {}
+        }
         let first_line = text.split(|&b| b == b'\n').next().unwrap_or(text);
         if memchr::memmem::find(first_line, b"\"type\"").is_some()
             && (memchr::memmem::find(first_line, b"\"Metric\"").is_some()
@@ -457,6 +474,7 @@ mod tests {
             (b"timestamp,name,response_time,success\n1.5,/a,3,True\n", FormatKind::LocustRequests),
             (b"RUN\tsim\tsim\t1700000000000\t \t3.9\nUSER\ts\t1\tSTART\t1\n", FormatKind::GatlingLog),
             (b"time,endpoint,duration_ms,ok\n2023-11-14 22:13:20,/a,12,true\n", FormatKind::GenericCsv),
+            (b"{\"schema\":\"perfsage.ingest/0\"}\n{\"t\":1,\"e\":2,\"l\":\"a\",\"s\":true}\n", FormatKind::PerfsageIngest),
             (
                 b"Timestamp,User Count,Type,Name,Requests/s,Failures/s,50%,Total Request Count,Total Failure Count\n",
                 FormatKind::LocustStatsHistory,

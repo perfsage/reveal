@@ -1767,7 +1767,9 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1799,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "reveal-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "ammonia",
  "axum",
@@ -1810,6 +1812,8 @@ dependencies = [
  "fernet",
  "flate2",
  "futures-util",
+ "getrandom 0.2.17",
+ "hmac",
  "http-body-util",
  "minijinja",
  "parquet",
@@ -1819,8 +1823,10 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sha2 0.10.9",
  "sqlx",
+ "subtle",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1835,18 +1841,21 @@ dependencies = [
 
 [[package]]
 name = "reveal-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "clap",
+ "getrandom 0.2.17",
+ "reqwest",
  "reveal-app",
  "reveal-engine",
+ "serde",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "reveal-engine"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "bincode",
  "crossbeam-channel",
@@ -1856,6 +1865,8 @@ dependencies = [
  "quick-xml",
  "serde",
  "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "zstd 0.13.6",
@@ -2075,6 +2086,19 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
 ]
 
 [[package]]
@@ -2659,6 +2683,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

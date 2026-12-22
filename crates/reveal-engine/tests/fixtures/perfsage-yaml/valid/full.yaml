@@ -1,0 +1,67 @@
+version: "0.1"
+project: checkout
+scenarios:
+  - name: peak-500u
+    description: Black Friday peak, 500 concurrent users
+    tool: jmeter
+    plan: perf/checkout.jmx
+    load_profile:
+      declared_model: closed
+      executor: ThreadGroup
+      target_users: 500
+      target_rps: null
+      ramp_up_s: 300
+      steady_s: 1500
+environments:
+  - name: perf-lab-2
+    base_url: https://checkout.perf.example.com
+    k8s:
+      context: perf-lab
+      namespace: shop
+      workloads: [checkout, payment]
+    version_probe:
+      url: https://checkout.perf.example.com/actuator/info
+      json_path: $.build.version
+slos:
+  - name: checkout-p95
+    label: POST /checkout
+    metric: p95
+    threshold: 800
+    comparison: lte
+    percentile_method: nearest-rank
+    window: steady-state
+  - name: overall-p99
+    label: "*"
+    metric: p99
+    threshold: 2000
+    comparison: lte
+    percentile_method: ddsketch
+    window: full
+  - name: error-rate
+    label: "*"
+    metric: error_rate_pct
+    threshold: 1
+    comparison: lte
+  - name: throughput
+    label: "*"
+    metric: throughput_rps
+    threshold: 250
+    comparison: gte
+  - name: apdex
+    label: "*"
+    metric: apdex
+    threshold: 0.9
+    comparison: gte
+integrations:
+  reveal:
+    url: https://reveal.example.com
+  signalpilot:
+    namespace: shop
+    prometheus_url: http://prometheus.monitoring.svc:9090
+  notify:
+    - kind: slack
+      url_env: PERFSAGE_SLACK_WEBHOOK_URL
+    - kind: google_chat
+      url_env: PERFSAGE_GCHAT_WEBHOOK_URL
+    - kind: webhook
+      url_env: PERFSAGE_WEBHOOK_URL

@@ -76,7 +76,10 @@ pub fn convert_parquet(
         s.latency = latency;
         s.idle_time = idle;
         s.connect = connect;
-        rollup.add(&s);
+        if rollup.add(&s).is_err() {
+            skipped += 1;
+            continue;
+        }
         good += 1;
     }
     if good == 0 {

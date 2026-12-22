@@ -1,0 +1,8 @@
+version: 0.1
+project: checkout
+slos:
+  - name: average-latency
+    label: "*"
+    metric: avg
+    threshold: 300
+    comparison: lte

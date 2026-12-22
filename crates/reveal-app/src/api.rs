@@ -1,11 +1,13 @@
 //! JSON/SSE API: reports, charts, jobs, settings and AI.
 
 use crate::ai;
+use crate::baseline;
 use crate::cache::Loaded;
 use crate::crypto::encrypt_key;
 use crate::db::{iso_opt, JobRow, ListQuery, ReportRow, ReportStatus, SortKey};
 use crate::error::{AppError, AppResult};
 use crate::jobs::Snapshot;
+use crate::metadata;
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -16,6 +18,7 @@ use axum_extra::extract::Query;
 use futures_util::stream::{self, Stream};
 use reveal_engine::analysis::SloConfig;
 use reveal_engine::charts::{self, ChartError, ChartQuery};
+use reveal_engine::compare;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -29,13 +32,16 @@ pub fn router() -> Router<AppState> {
         .route("/reports", get(list_reports))
         .route("/reports/flush", post(flush))
         .route("/reports/{id}", get(get_report).patch(patch_report).delete(delete_report))
+        .route("/reports/{id}/metadata", get(metadata::get_metadata).patch(metadata::patch_metadata))
         .route("/reports/{id}/analysis", get(analysis))
+        .route("/reports/{id}/baseline", get(baseline))
         .route("/reports/{id}/labels", get(labels))
         .route("/reports/{id}/rejected", get(rejected))
         .route("/reports/{id}/charts", get(chart_catalog))
         .route("/reports/{id}/charts/{chart}", get(chart))
         .route("/compare", get(compare))
         .merge(crate::export::router())
+        .merge(crate::shares::api_router())
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/events", get(job_events))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -125,6 +131,26 @@ pub async fn ready(st: &AppState, id: &str) -> AppResult<(ReportRow, Arc<Loaded>
     Ok((r, loaded))
 }
 
+fn tags_json(r: &ReportRow) -> Value {
+    match r.run_metadata() {
+        Ok(m) => json!(m.tags),
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable run metadata; listing the report without tags");
+            json!({})
+        }
+    }
+}
+
+fn gate_json(r: &ReportRow) -> Value {
+    match baseline::gate(r) {
+        Ok(g) => g.unwrap_or(Value::Null),
+        Err(e) => {
+            tracing::warn!(error = %e, "unreadable gate; listing the report without it");
+            Value::Null
+        }
+    }
+}
+
 pub fn report_json(r: &ReportRow) -> Value {
     let format_display = r
         .format
@@ -148,12 +174,33 @@ pub fn report_json(r: &ReportRow) -> Value {
         "engine_version": r.engine_version,
         "has_ai_insights": r.has_ai_insights,
         "has_slo_override": r.slo_config_json.is_some(),
+        "project": r.project,
+        "scenario": r.scenario,
+        "run_id": r.run_id,
+        "release_version": r.release_version,
+        "git_sha": r.git_sha,
+        "environment": r.environment,
+        "testbed_fingerprint": r.testbed_fingerprint,
+        "ci_provider": r.ci_provider,
+        "ci_build_url": r.ci_build_url,
+        "branch": r.branch,
+        "tags": tags_json(r),
+        "gate": gate_json(r),
     })
+}
+
+/// A report in a list: everything but the recorded CI gate, which can be large.
+pub fn report_list_json(r: &ReportRow) -> Value {
+    let mut v = report_json(r);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("gate");
+    }
+    v
 }
 
 // ---- reports -------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct ListParams {
     pub q: Option<String>,
     pub status: Option<String>,
@@ -161,6 +208,13 @@ pub struct ListParams {
     pub order: Option<String>,
     pub page: Option<i64>,
     pub per_page: Option<i64>,
+    pub project: Option<String>,
+    pub scenario: Option<String>,
+    pub environment: Option<String>,
+}
+
+fn exact(v: &Option<String>) -> Option<String> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 pub fn list_query(p: &ListParams) -> AppResult<(ListQuery, i64, i64)> {
@@ -186,7 +240,17 @@ pub fn list_query(p: &ListParams) -> AppResult<(ListQuery, i64, i64)> {
     let per_page = p.per_page.unwrap_or(25).clamp(1, 200);
     let search = p.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     Ok((
-        ListQuery { search, status, sort, descending, offset: (page - 1) * per_page, limit: per_page },
+        ListQuery {
+            search,
+            status,
+            project: exact(&p.project),
+            scenario: exact(&p.scenario),
+            environment: exact(&p.environment),
+            sort,
+            descending,
+            offset: (page - 1) * per_page,
+            limit: per_page,
+        },
         page,
         per_page,
     ))
@@ -198,7 +262,7 @@ async fn list_reports(State(st): State<AppState>, Query(p): Query<ListParams>) -
     let counts: serde_json::Map<String, Value> =
         st.db.count_by_status().await?.into_iter().map(|(s, n)| (s.to_lowercase(), json!(n))).collect();
     Ok(Json(json!({
-        "items": rows.iter().map(report_json).collect::<Vec<_>>(),
+        "items": rows.iter().map(report_list_json).collect::<Vec<_>>(),
         "total": total,
         "page": page,
         "per_page": per_page,
@@ -257,7 +321,7 @@ async fn patch_report(
     get_report(State(st), Path(id)).await
 }
 
-async fn remove_report(st: &AppState, id: &str) -> AppResult<()> {
+pub(crate) async fn remove_report(st: &AppState, id: &str) -> AppResult<()> {
     if let Some(j) = st.db.job_for_report(id).await? {
         st.jobs.cancel(&j.id);
     }
@@ -438,42 +502,6 @@ async fn rejected(State(st): State<AppState>, Path(id): Path<String>) -> AppResu
 
 // ---- run comparison ------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum Kind {
-    /// Milliseconds; lower is better; changes under 5 ms are noise.
-    Latency,
-    /// Percent of requests; lower is better; compared in percentage points.
-    ErrorRate,
-    /// Requests per second; higher is better.
-    Throughput,
-}
-
-/// `regressed`, `improved` or `same` for the change from `a` (baseline) to `b`.
-fn judge(kind: Kind, a: f64, b: f64) -> &'static str {
-    let pct = if a.abs() > f64::EPSILON { (b - a) / a * 100.0 } else { 0.0 };
-    match kind {
-        Kind::Latency if pct > 10.0 && b - a >= 5.0 => "regressed",
-        Kind::Latency if pct < -10.0 && a - b >= 5.0 => "improved",
-        Kind::ErrorRate if b - a >= 0.5 => "regressed",
-        Kind::ErrorRate if a - b >= 0.5 => "improved",
-        Kind::Throughput if pct < -10.0 => "regressed",
-        Kind::Throughput if pct > 10.0 => "improved",
-        _ => "same",
-    }
-}
-
-fn delta_pct(a: f64, b: f64) -> Value {
-    if a.abs() > f64::EPSILON {
-        json!(((b - a) / a * 1000.0).round() / 10.0)
-    } else {
-        Value::Null
-    }
-}
-
-fn metric(key: &str, label: &str, unit: &str, kind: Kind, a: f64, b: f64) -> Value {
-    json!({"key": key, "label": label, "unit": unit, "a": a, "b": b, "delta_pct": delta_pct(a, b), "status": judge(kind, a, b)})
-}
-
 #[derive(Deserialize)]
 struct CompareParams {
     a: String,
@@ -489,77 +517,18 @@ async fn compare(State(st): State<AppState>, Query(p): Query<CompareParams>) -> 
     let (rb, lb) = ready(&st, &p.b).await?;
     let (aa, ab) =
         (la.analysis(&effective_slo(&st, &ra).await?), lb.analysis(&effective_slo(&st, &rb).await?));
-    let (oa, ob) = (&aa.overall, &ab.overall);
-    let overall: Vec<Value> = vec![
-        metric("p50", "p50", "ms", Kind::Latency, oa.p50, ob.p50),
-        metric("p90", "p90", "ms", Kind::Latency, oa.p90, ob.p90),
-        metric("p95", "p95", "ms", Kind::Latency, oa.p95, ob.p95),
-        metric("p99", "p99", "ms", Kind::Latency, oa.p99, ob.p99),
-        metric("mean", "Mean", "ms", Kind::Latency, oa.mean, ob.mean),
-        metric("error_rate", "Error rate", "%", Kind::ErrorRate, oa.error_rate_pct, ob.error_rate_pct),
-        metric("throughput", "Throughput", "req/s", Kind::Throughput, oa.throughput_rps, ob.throughput_rps),
-    ];
-    let mut labels: Vec<Value> = Vec::new();
-    let mut only_a: Vec<&str> = Vec::new();
-    for x in &aa.labels {
-        match ab.labels.iter().find(|y| y.label == x.label) {
-            Some(y) => {
-                let p99 = metric("p99", "p99", "ms", Kind::Latency, x.p99, y.p99);
-                let p90 = metric("p90", "p90", "ms", Kind::Latency, x.p90, y.p90);
-                let err = metric(
-                    "error_rate",
-                    "Error rate",
-                    "%",
-                    Kind::ErrorRate,
-                    x.error_rate * 100.0,
-                    y.error_rate * 100.0,
-                );
-                let status = [&p99, &p90, &err].iter().map(|m| m["status"].as_str().unwrap_or("same")).fold(
-                    "same",
-                    |acc, s| match (acc, s) {
-                        ("regressed", _) | (_, "regressed") => "regressed",
-                        ("improved", _) | (_, "improved") => "improved",
-                        _ => "same",
-                    },
-                );
-                labels.push(json!({"label": x.label, "count_a": x.count, "count_b": y.count, "p90": p90, "p99": p99, "error_rate": err, "status": status}));
-            }
-            None => only_a.push(&x.label),
-        }
-    }
-    let only_b: Vec<&str> = ab
-        .labels
-        .iter()
-        .filter(|y| !aa.labels.iter().any(|x| x.label == y.label))
-        .map(|y| y.label.as_str())
-        .collect();
-    let rank = |v: &Value| match v["status"].as_str() {
-        Some("regressed") => 0,
-        Some("improved") => 2,
-        _ => 1,
-    };
-    labels.sort_by(|x, y| {
-        rank(x).cmp(&rank(y)).then_with(|| {
-            let d = |v: &Value| v["p99"]["delta_pct"].as_f64().unwrap_or(0.0);
-            d(y).partial_cmp(&d(x)).unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
-    let regressions = overall.iter().filter(|m| m["status"] == "regressed").count();
-    let improvements = overall.iter().filter(|m| m["status"] == "improved").count();
-    Ok(Json(json!({
-        "a": {"report": report_json(&ra), "verdict": aa.verdict, "slo_pass": aa.slo_pass},
-        "b": {"report": report_json(&rb), "verdict": ab.verdict, "slo_pass": ab.slo_pass},
-        "overall": overall,
-        "labels": labels,
-        "only_a": only_a,
-        "only_b": only_b,
-        "summary": {
-            "regressions": regressions,
-            "improvements": improvements,
-            "label_regressions": labels.iter().filter(|l| l["status"] == "regressed").count(),
-            "label_improvements": labels.iter().filter(|l| l["status"] == "improved").count(),
-        },
-    })))
+    let mut v = comparison_json(&compare::compare(&aa, &ab))?;
+    v["a"] = json!({"report": report_json(&ra), "verdict": aa.verdict, "slo_pass": aa.slo_pass});
+    v["b"] = json!({"report": report_json(&rb), "verdict": ab.verdict, "slo_pass": ab.slo_pass});
+    Ok(Json(v))
+}
+
+pub fn comparison_json(c: &compare::Comparison) -> AppResult<Value> {
+    serde_json::to_value(c).map_err(|e| AppError::Internal(format!("serialising a run comparison: {e}")))
+}
+
+async fn baseline(State(st): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Value>> {
+    Ok(Json(baseline::baseline_json(&st, &id).await?))
 }
 
 // ---- jobs ----------------------------------------------------------------
@@ -747,19 +716,6 @@ async fn generate_ai_inner(st: &AppState, id: &str) -> Result<String, (axum::htt
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn judge_applies_noise_floors_and_directions() {
-        assert_eq!(judge(Kind::Latency, 100.0, 125.0), "regressed");
-        assert_eq!(judge(Kind::Latency, 100.0, 105.0), "same", "under 10%");
-        assert_eq!(judge(Kind::Latency, 2.0, 4.0), "same", "under the 5 ms floor");
-        assert_eq!(judge(Kind::Latency, 100.0, 70.0), "improved");
-        assert_eq!(judge(Kind::ErrorRate, 0.1, 0.8), "regressed");
-        assert_eq!(judge(Kind::ErrorRate, 2.0, 0.5), "improved");
-        assert_eq!(judge(Kind::Throughput, 100.0, 80.0), "regressed");
-        assert_eq!(judge(Kind::Throughput, 100.0, 130.0), "improved");
-        assert_eq!(judge(Kind::Latency, 0.0, 50.0), "same", "no baseline to compare against");
-    }
 
     #[test]
     fn overlay_validates_and_merges() {

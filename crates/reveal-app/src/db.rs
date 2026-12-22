@@ -1,8 +1,9 @@
 //! SQLite persistence. The schema is the 1.x one (same table and column names,
-//! enum members stored by name) plus three nullable columns, so an existing
-//! database opens unchanged.
+//! enum members stored by name) plus nullable columns added on open, so an
+//! existing database opens unchanged.
 
 use crate::error::{AppError, AppResult};
+use reveal_engine::run::{RunMetadata, TEXT_FIELDS};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{FromRow, Row, SqlitePool};
@@ -85,9 +86,50 @@ pub struct ReportRow {
     pub tool: Option<String>,
     pub format: Option<String>,
     pub engine_version: Option<String>,
+    pub project: Option<String>,
+    pub scenario: Option<String>,
+    pub run_id: Option<String>,
+    pub release_version: Option<String>,
+    pub git_sha: Option<String>,
+    pub environment: Option<String>,
+    pub testbed_fingerprint: Option<String>,
+    pub ci_provider: Option<String>,
+    pub ci_build_url: Option<String>,
+    pub branch: Option<String>,
+    /// JSON object of strings.
+    pub tags: Option<String>,
+    pub run_context_json: Option<String>,
+    /// JSON object: field name → source.
+    pub field_sources: Option<String>,
+    /// The CI gate verdict sent with the upload: a JSON object with a boolean `passed`.
+    pub gate_json: Option<String>,
 }
 
 impl ReportRow {
+    /// The stored run metadata; fails if a JSON column was corrupted.
+    pub fn run_metadata(&self) -> AppResult<RunMetadata> {
+        let map = |column: &str, raw: &Option<String>| {
+            raw.as_deref().map(serde_json::from_str).transpose().map(Option::unwrap_or_default).map_err(|e| {
+                AppError::Internal(format!("report {} has malformed {column} {raw:?}: {e}", self.id))
+            })
+        };
+        Ok(RunMetadata {
+            project: self.project.clone(),
+            scenario: self.scenario.clone(),
+            run_id: self.run_id.clone(),
+            release_version: self.release_version.clone(),
+            git_sha: self.git_sha.clone(),
+            environment: self.environment.clone(),
+            testbed_fingerprint: self.testbed_fingerprint.clone(),
+            ci_provider: self.ci_provider.clone(),
+            ci_build_url: self.ci_build_url.clone(),
+            branch: self.branch.clone(),
+            tags: map("tags", &self.tags)?,
+            run_context_json: self.run_context_json.clone(),
+            field_sources: map("field_sources", &self.field_sources)?,
+        })
+    }
+
     pub fn status_kind(&self) -> Option<ReportStatus> {
         ReportStatus::parse(&self.status)
     }
@@ -165,17 +207,21 @@ impl SortKey {
 pub struct ListQuery {
     pub search: Option<String>,
     pub status: Option<ReportStatus>,
+    /// Exact-match metadata filters.
+    pub project: Option<String>,
+    pub scenario: Option<String>,
+    pub environment: Option<String>,
     pub sort: SortKey,
     pub descending: bool,
     pub offset: i64,
     pub limit: i64,
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:%S%.6f").to_string()
 }
 
-fn iso(db_time: &str) -> String {
+pub(crate) fn iso(db_time: &str) -> String {
     let t = db_time.replace(' ', "T");
     if t.ends_with('Z') {
         t
@@ -195,9 +241,10 @@ pub struct Db {
 
 const REPORT_COLS: &str = "id, name, source_filename, status, created_at, size_bytes, row_count, parsed_row_count, \
     error_row_count, duration_seconds, jmeter_version_detected, slo_config_json, has_ai_insights, tenant_id, tool, format, \
-    engine_version";
+    engine_version, project, scenario, run_id, release_version, git_sha, environment, testbed_fingerprint, ci_provider, \
+    ci_build_url, branch, tags, run_context_json, field_sources, gate_json";
 
-const SCHEMA: [&str; 4] = [
+const SCHEMA: [&str; 6] = [
     "CREATE TABLE IF NOT EXISTS report (
         id VARCHAR NOT NULL, name VARCHAR NOT NULL, source_filename VARCHAR NOT NULL,
         status VARCHAR(10) NOT NULL, created_at DATETIME NOT NULL, size_bytes INTEGER NOT NULL,
@@ -215,10 +262,40 @@ const SCHEMA: [&str; 4] = [
         id VARCHAR NOT NULL, report_id VARCHAR NOT NULL, kind VARCHAR NOT NULL, severity VARCHAR(8) NOT NULL,
         message VARCHAR NOT NULL, data_json VARCHAR, PRIMARY KEY (id),
         FOREIGN KEY(report_id) REFERENCES report (id))",
+    "CREATE TABLE IF NOT EXISTS api_token (
+        id VARCHAR NOT NULL, name VARCHAR NOT NULL, scope VARCHAR NOT NULL, secret_hash VARCHAR NOT NULL,
+        created_at DATETIME NOT NULL, revoked_at DATETIME, PRIMARY KEY (id))",
+    "CREATE TABLE IF NOT EXISTS share_link (
+        id VARCHAR NOT NULL, report_id VARCHAR NOT NULL, secret_hash VARCHAR NOT NULL,
+        created_at DATETIME NOT NULL, expires_at DATETIME NOT NULL, revoked_at DATETIME, PRIMARY KEY (id),
+        FOREIGN KEY(report_id) REFERENCES report (id))",
 ];
 
-const V2_COLUMNS: [(&str, &str); 3] =
-    [("tool", "VARCHAR"), ("format", "VARCHAR"), ("engine_version", "VARCHAR")];
+/// Columns added since 1.x, all nullable.
+const ADDED_COLUMNS: [(&str, &str); 17] = [
+    ("tool", "VARCHAR"),
+    ("format", "VARCHAR"),
+    ("engine_version", "VARCHAR"),
+    ("project", "VARCHAR"),
+    ("scenario", "VARCHAR"),
+    ("run_id", "VARCHAR"),
+    ("release_version", "VARCHAR"),
+    ("git_sha", "VARCHAR"),
+    ("environment", "VARCHAR"),
+    ("testbed_fingerprint", "VARCHAR"),
+    ("ci_provider", "VARCHAR"),
+    ("ci_build_url", "VARCHAR"),
+    ("branch", "VARCHAR"),
+    ("tags", "VARCHAR"),
+    ("run_context_json", "VARCHAR"),
+    ("field_sources", "VARCHAR"),
+    ("gate_json", "VARCHAR"),
+];
+
+const INDEXES: [&str; 2] = [
+    "CREATE UNIQUE INDEX IF NOT EXISTS report_run_id ON report (run_id) WHERE run_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS report_project_scenario ON report (project, scenario)",
+];
 
 impl Db {
     /// Opens (creating if needed) the database at `path` and brings the schema up to date.
@@ -267,10 +344,13 @@ impl Db {
             .iter()
             .map(|r| r.get::<String, _>("name"))
             .collect();
-        for (col, ty) in V2_COLUMNS {
+        for (col, ty) in ADDED_COLUMNS {
             if !have.iter().any(|c| c == col) {
                 sqlx::query(&format!("ALTER TABLE report ADD COLUMN {col} {ty}")).execute(&self.pool).await?;
             }
+        }
+        for ddl in INDEXES {
+            sqlx::query(ddl).execute(&self.pool).await?;
         }
         Ok(())
     }
@@ -325,6 +405,14 @@ impl Db {
         }
         if let Some(s) = q.status {
             binds.push(s.db().to_string());
+        }
+        for (column, value) in
+            [("project", &q.project), ("scenario", &q.scenario), ("environment", &q.environment)]
+        {
+            if let Some(v) = value {
+                filter.push_str(&format!(" AND {column} = ?"));
+                binds.push(v.clone());
+            }
         }
         let order = format!(
             " ORDER BY {} {}, created_at DESC, id",
@@ -448,15 +536,50 @@ impl Db {
         Ok(())
     }
 
-    /// Deletes a report with its jobs and insights; `true` if the report existed.
+    /// Deletes a report with its jobs, insights and share links; `true` if the report existed.
     pub async fn delete_report(&self, id: &str) -> AppResult<bool> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM share_link WHERE report_id = ?").bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM insight WHERE report_id = ?").bind(id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM job WHERE report_id = ?").bind(id).execute(&mut *tx).await?;
         let n =
             sqlx::query("DELETE FROM report WHERE id = ?").bind(id).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
         Ok(n > 0)
+    }
+
+    pub async fn set_gate(&self, id: &str, json: Option<&str>) -> AppResult<()> {
+        sqlx::query("UPDATE report SET gate_json = ? WHERE id = ?")
+            .bind(json)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Ready reports of the same project, scenario and environment created before
+    /// `before` (a missing scenario or environment matches only a missing one), newest first.
+    pub async fn earlier_runs(
+        &self,
+        id: &str,
+        project: &str,
+        scenario: Option<&str>,
+        environment: Option<&str>,
+        before: &str,
+        limit: i64,
+    ) -> AppResult<Vec<ReportRow>> {
+        Ok(sqlx::query_as::<_, ReportRow>(&format!(
+            "SELECT {REPORT_COLS} FROM report WHERE status = 'READY' AND id <> ? AND project = ? \
+             AND scenario IS ? AND environment IS ? AND created_at < ? ORDER BY created_at DESC, id LIMIT ?"
+        ))
+        .bind(id)
+        .bind(project)
+        .bind(scenario)
+        .bind(environment)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Ids of all reports, newest first.
@@ -467,6 +590,59 @@ impl Db {
             .iter()
             .map(|r| r.get::<String, _>("id"))
             .collect())
+    }
+
+    /// Writes all metadata columns of a report. A `run_id` held by another report is a
+    /// conflict, unless that report failed, in which case it releases the id.
+    pub async fn set_run_metadata(&self, id: &str, m: &RunMetadata) -> AppResult<()> {
+        if let Some(run_id) = &m.run_id {
+            let holder = sqlx::query("SELECT id, status FROM report WHERE run_id = ? AND id <> ?")
+                .bind(run_id)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+            if let Some(holder) = holder {
+                let other: String = holder.get("id");
+                if holder.get::<String, _>("status") != ReportStatus::Failed.db() {
+                    return Err(AppError::Conflict(format!(
+                        "run_id {run_id:?} already belongs to report {other}"
+                    )));
+                }
+                sqlx::query("UPDATE report SET run_id = NULL WHERE id = ?")
+                    .bind(&other)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        let json = |column: &str, map: &std::collections::BTreeMap<String, String>| {
+            (!map.is_empty())
+                .then(|| serde_json::to_string(map))
+                .transpose()
+                .map_err(|e| AppError::Internal(format!("serialising {column} of report {id}: {e}")))
+        };
+        let assignments: Vec<String> = TEXT_FIELDS.iter().map(|f| format!("{f} = ?")).collect();
+        let sql = format!(
+            "UPDATE report SET {}, tags = ?, run_context_json = ?, field_sources = ? WHERE id = ?",
+            assignments.join(", ")
+        );
+        let mut query = sqlx::query(&sql);
+        for field in TEXT_FIELDS {
+            query = query.bind(m.get(field));
+        }
+        query
+            .bind(json("tags", &m.tags)?)
+            .bind(&m.run_context_json)
+            .bind(json("field_sources", &m.field_sources)?)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| match e.as_database_error() {
+                Some(d) if d.is_unique_violation() => {
+                    AppError::Conflict(format!("run_id {:?} already belongs to another report", m.run_id))
+                }
+                _ => e.into(),
+            })?;
+        Ok(())
     }
 
     // ---- jobs ----------------------------------------------------------
@@ -604,6 +780,9 @@ mod tests {
         ListQuery {
             search: None,
             status: None,
+            project: None,
+            scenario: None,
+            environment: None,
             sort: SortKey::Created,
             descending: true,
             offset: 0,
@@ -693,8 +872,66 @@ mod tests {
         }
         let db = Db::open(&path).await.unwrap();
         let r = db.report("old").await.unwrap().unwrap();
+        assert_eq!(r.run_metadata().unwrap(), RunMetadata::default());
+        db.set_run_metadata("old", &meta("p", "s", "id-1")).await.unwrap();
+        Db::open(&path).await.unwrap();
         assert_eq!(r.status_kind(), Some(ReportStatus::Ready));
         assert_eq!(r.tool, None);
         assert_eq!(r.created_iso(), "2025-01-02T03:04:05.123456Z");
+    }
+
+    fn meta(project: &str, scenario: &str, run_id: &str) -> RunMetadata {
+        let mut m = RunMetadata::default();
+        for (field, value) in [("project", project), ("scenario", scenario), ("run_id", run_id)] {
+            if !value.is_empty() {
+                m.set(field, value, "flag").unwrap();
+            }
+        }
+        m
+    }
+
+    #[tokio::test]
+    async fn run_metadata_round_trips_and_filters_the_list() {
+        let db = Db::memory().await.unwrap();
+        let a = db.create_report("a", "a", 0).await.unwrap();
+        let _b = db.create_report("b", "b", 0).await.unwrap();
+        let mut m = meta("checkout", "peak", "r1");
+        m.set_tags_json(r#"{"k":"v"}"#, "flag").unwrap();
+        let doc =
+            r#"{"schema":"perfsage.run-context/1.0","run_id":"r1","project":"ignored-later","z":1,  "a":2}"#;
+        m.apply_context(doc, None).unwrap();
+        m.set("project", "checkout", "flag").unwrap();
+        db.set_run_metadata(&a.id, &m).await.unwrap();
+        assert_eq!(db.report(&a.id).await.unwrap().unwrap().run_metadata().unwrap(), m);
+
+        let q = |project: &str, scenario: Option<&str>| ListQuery {
+            search: None,
+            status: None,
+            project: Some(project.into()),
+            scenario: scenario.map(Into::into),
+            environment: None,
+            sort: SortKey::Created,
+            descending: true,
+            offset: 0,
+            limit: 10,
+        };
+        assert_eq!(db.list_reports(&q("checkout", None)).await.unwrap().1, 1);
+        assert_eq!(db.list_reports(&q("checkout", Some("soak"))).await.unwrap().1, 0);
+        assert_eq!(db.list_reports(&q("check", None)).await.unwrap().1, 0, "filters match exactly");
+    }
+
+    #[tokio::test]
+    async fn run_ids_are_unique_until_the_holder_fails() {
+        let db = Db::memory().await.unwrap();
+        let a = db.create_report("a", "a", 0).await.unwrap();
+        let b = db.create_report("b", "b", 0).await.unwrap();
+        db.set_run_metadata(&a.id, &meta("p", "s", "same")).await.unwrap();
+        db.set_run_metadata(&a.id, &meta("p", "s", "same")).await.unwrap();
+        let err = db.set_run_metadata(&b.id, &meta("p", "s", "same")).await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err}");
+        assert!(err.to_string().contains("same") && err.to_string().contains(&a.id), "{err}");
+        db.set_report_status(&a.id, ReportStatus::Failed).await.unwrap();
+        db.set_run_metadata(&b.id, &meta("p", "s", "same")).await.unwrap();
+        assert_eq!(db.report(&a.id).await.unwrap().unwrap().run_id, None);
     }
 }

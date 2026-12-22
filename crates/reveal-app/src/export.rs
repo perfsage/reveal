@@ -21,6 +21,7 @@ use reveal_engine::charts::{self, ChartQuery, Status};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -55,11 +56,8 @@ impl ExportParams {
     }
 }
 
-/// Chrome/Chromium: `configured` if given (it must exist), else `CHROME_BIN`-style discovery.
-pub fn find_chrome(configured: Option<&FsPath>) -> Option<PathBuf> {
-    if let Some(p) = configured {
-        return p.is_file().then(|| p.to_path_buf());
-    }
+/// Where Chrome, Chromium or (on Windows) Edge may be installed, most preferred first.
+fn chrome_candidates(var: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
     const FIXED: [&str; 6] = [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -68,14 +66,26 @@ pub fn find_chrome(configured: Option<&FsPath>) -> Option<PathBuf> {
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
     ];
-    if let Some(p) = FIXED.iter().map(PathBuf::from).find(|p| p.is_file()) {
-        return Some(p);
+    const WINDOWS_ROOTS: [&str; 3] = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"];
+    let mut out: Vec<PathBuf> = FIXED.iter().map(PathBuf::from).collect();
+    let roots: Vec<PathBuf> = WINDOWS_ROOTS.iter().filter_map(|k| var(k)).map(PathBuf::from).collect();
+    for (vendor, product, exe) in [("Google", "Chrome", "chrome.exe"), ("Microsoft", "Edge", "msedge.exe")] {
+        out.extend(roots.iter().map(|r| r.join(vendor).join(product).join("Application").join(exe)));
     }
-    let path = std::env::var_os("PATH")?;
-    ["google-chrome", "chromium", "chromium-browser", "chrome"]
-        .iter()
-        .flat_map(|name| std::env::split_paths(&path).map(move |dir| dir.join(name)))
-        .find(|p| p.is_file())
+    if let Some(path) = var("PATH") {
+        for name in ["google-chrome", "chromium", "chromium-browser", "chrome", "chrome.exe", "msedge.exe"] {
+            out.extend(std::env::split_paths(&path).map(|dir| dir.join(name)));
+        }
+    }
+    out
+}
+
+/// Chrome/Chromium: `configured` if given (it must exist), else `CHROME_BIN`-style discovery.
+pub fn find_chrome(configured: Option<&FsPath>) -> Option<PathBuf> {
+    if let Some(p) = configured {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    chrome_candidates(|k| std::env::var_os(k)).into_iter().find(|p| p.is_file())
 }
 
 fn export_key(r: &ReportRow, cfg: &SloConfig) -> String {
@@ -140,15 +150,24 @@ async fn ensure_html(st: &AppState, id: &str, force: bool) -> AppResult<(ReportR
     Ok((r, file))
 }
 
+/// The current self-contained HTML export of a ready report.
+pub(crate) async fn html_bytes(st: &AppState, id: &str) -> AppResult<(ReportRow, Vec<u8>)> {
+    let (r, file) = ensure_html(st, id, false).await?;
+    let bytes = tokio::fs::read(&file)
+        .await
+        .map_err(|e| AppError::Internal(format!("reading export {}: {e}", file.display())))?;
+    Ok((r, bytes))
+}
+
 async fn html(
     State(st): State<AppState>,
     Path(id): Path<String>,
     Query(p): Query<ExportParams>,
 ) -> AppResult<Response<Body>> {
-    let (r, file) = ensure_html(&st, &id, p.force()).await?;
-    let bytes = tokio::fs::read(&file)
-        .await
-        .map_err(|e| AppError::Internal(format!("reading export {}: {e}", file.display())))?;
+    if p.force() {
+        ensure_html(&st, &id, true).await?;
+    }
+    let (r, bytes) = html_bytes(&st, &id).await?;
     attachment(&r.name, "html", "text/html; charset=utf-8", bytes)
 }
 
@@ -331,4 +350,38 @@ fn render_html(r: &ReportRow, loaded: &Loaded, cfg: &SloConfig) -> AppResult<Str
         "generated_at": chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
     });
     web::render("export.html", ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrome_candidates_cover_windows_installs_and_exe_names_on_path() {
+        let env = |k: &str| -> Option<OsString> {
+            match k {
+                "PROGRAMFILES" => Some(OsString::from("PF")),
+                "PROGRAMFILES(X86)" => Some(OsString::from("PF86")),
+                "LOCALAPPDATA" => Some(OsString::from("LAD")),
+                "PATH" => std::env::join_paths(["bin1", "bin2"]).ok(),
+                _ => None,
+            }
+        };
+        let found = chrome_candidates(env);
+        let chrome = |root: &str| {
+            FsPath::new(root).join("Google").join("Chrome").join("Application").join("chrome.exe")
+        };
+        let edge = |root: &str| {
+            FsPath::new(root).join("Microsoft").join("Edge").join("Application").join("msedge.exe")
+        };
+        for want in [chrome("PF"), chrome("PF86"), chrome("LAD"), edge("PF"), edge("PF86")] {
+            assert!(found.contains(&want), "{} missing from {found:?}", want.display());
+        }
+        for want in ["chrome.exe", "msedge.exe", "google-chrome", "chromium"] {
+            assert!(found.contains(&FsPath::new("bin2").join(want)), "bin2/{want} missing from {found:?}");
+        }
+        assert!(found.contains(&PathBuf::from("/usr/bin/chromium")));
+        let pos = |p: &PathBuf| found.iter().position(|f| f == p).unwrap();
+        assert!(pos(&chrome("PF")) < pos(&edge("PF")), "Chrome is preferred over Edge");
+    }
 }

@@ -1,11 +1,15 @@
+mod analyze;
+mod context;
 mod gate;
+mod hub;
+mod run_args;
+mod token;
 
 use clap::{Parser, Subcommand};
 use reveal_engine::analysis::{analyze, SloConfig};
 use reveal_engine::bundle;
 use reveal_engine::charts::{self, ChartQuery};
 use reveal_engine::gen::{write_to, GenSpec, Limit};
-use reveal_engine::ingest::{ingest_path, ingest_reader, IngestOptions, Progress};
 use reveal_engine::model::FormatKind;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -28,6 +32,14 @@ enum Command {
         /// Port (overrides PORT).
         #[arg(long)]
         port: Option<u16>,
+        /// Listen beyond this machine without authentication (REVEAL_INSECURE_NO_AUTH).
+        #[arg(long)]
+        insecure_no_auth: bool,
+    },
+    /// Manage API tokens (stored in the server's database).
+    Token {
+        #[command(subcommand)]
+        command: token::TokenCommand,
     },
     /// Import 1.x reports (samples.parquet) into the 2.0 bundle format.
     Migrate {
@@ -62,40 +74,7 @@ enum Command {
         stats: bool,
     },
     /// Analyse a result file (or `-` for stdin) and write a report bundle.
-    Analyze {
-        /// Input file or `-`.
-        input: String,
-        /// Bundle output path.
-        #[arg(long, short, default_value = "report.rvl")]
-        out: PathBuf,
-        /// Force an input format instead of auto-detecting.
-        #[arg(long)]
-        format: Option<String>,
-        /// Worker threads (default: all cores).
-        #[arg(long)]
-        threads: Option<usize>,
-        /// Print the full analysis as JSON on stdout.
-        #[arg(long)]
-        json: bool,
-        /// p90 objective in ms.
-        #[arg(long, default_value_t = 1000.0)]
-        p90_ms: f64,
-        /// p99 objective in ms.
-        #[arg(long, default_value_t = 3000.0)]
-        p99_ms: f64,
-        /// Error-rate objective in percent.
-        #[arg(long, default_value_t = 1.0)]
-        error_rate_pct: f64,
-        /// Apdex threshold T in seconds.
-        #[arg(long, default_value_t = 0.5)]
-        apdex_t: f64,
-        /// Exit with status 2 when any objective is breached (for CI).
-        #[arg(long)]
-        fail_on_breach: bool,
-        /// Write SLO results as JUnit XML.
-        #[arg(long)]
-        junit: Option<PathBuf>,
-    },
+    Analyze(Box<analyze::AnalyzeArgs>),
     /// Generate synthetic load-test output (for demos, tests and benchmarks).
     Gen {
         /// Output format.
@@ -138,14 +117,17 @@ fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 /// What a finished command asks the process to do.
-enum Outcome {
+pub(crate) enum Outcome {
     Done,
+    /// `--fail-on-breach` and an objective was breached: exit 2.
     SloBreached,
+    /// `--fail-on-regression` and the run regressed against its baseline: exit 3.
+    Regressed,
 }
 
 fn run(cli: Cli) -> Result<Outcome, String> {
     match cli.command {
-        Command::Serve { host, port } => {
+        Command::Serve { host, port, insecure_no_auth } => {
             let mut settings = reveal_app::config::Settings::from_env().map_err(|e| e.to_string())?;
             if let Some(h) = host {
                 settings.host = h;
@@ -153,8 +135,10 @@ fn run(cli: Cli) -> Result<Outcome, String> {
             if let Some(p) = port {
                 settings.port = p;
             }
+            settings.insecure_no_auth |= insecure_no_auth;
             reveal_app::app::serve_blocking(settings).map(|()| Outcome::Done)
         }
+        Command::Token { command } => command.run().map(|()| Outcome::Done),
         Command::Migrate { data_dir, database } => {
             let data_dir = data_dir
                 .or_else(|| std::env::var_os("DATA_DIR").map(PathBuf::from))
@@ -208,90 +192,11 @@ fn run(cli: Cli) -> Result<Outcome, String> {
             }
             Ok(Outcome::Done)
         }
-        Command::Analyze {
-            input,
-            out,
-            format,
-            threads,
-            json,
-            p90_ms,
-            p99_ms,
-            error_rate_pct,
-            apdex_t,
-            fail_on_breach,
-            junit,
-        } => {
-            let forced = match format {
-                Some(f) => Some(FormatKind::parse(&f).ok_or_else(|| format!("unknown format {f:?}"))?),
-                None => None,
-            };
-            let mut opts = IngestOptions { forced, ..Default::default() };
-            if let Some(t) = threads {
-                opts.threads = t.max(1);
-            }
-            let started = std::time::Instant::now();
-            let last = std::sync::atomic::AtomicU64::new(0);
-            let progress = |p: Progress| {
-                let now = p.elapsed_secs as u64;
-                if last.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
-                    let mbs = p.bytes as f64 / 1e6 / p.elapsed_secs.max(1e-3);
-                    eprintln!(
-                        "  {:>8.1} MB read, {:>12} rows, {:>8.0} MB/s",
-                        p.bytes as f64 / 1e6,
-                        p.rows,
-                        mbs
-                    );
-                }
-            };
-            let output = if input == "-" {
-                opts.source_name = "stdin".into();
-                ingest_reader(Box::new(std::io::stdin()), opts, &progress)
-            } else {
-                ingest_path(&PathBuf::from(&input), opts, &progress)
-            }
-            .map_err(|e| e.to_string())?;
-            let ingest_secs = started.elapsed().as_secs_f64();
-            let r = &output.report;
-            let size = bundle::save(r, &out).map_err(|e| e.to_string())?;
-            eprintln!(
-                "{}: {} rows ({} rejected), {} labels in {:.2}s ({:.0} MB/s); bundle {:.2} MB -> {}",
-                r.meta.format.display(),
-                r.totals.rows,
-                r.meta.rejected,
-                r.labels.len(),
-                ingest_secs,
-                r.meta.size_bytes as f64 / 1e6 / ingest_secs.max(1e-3),
-                size as f64 / 1e6,
-                out.display()
-            );
-            let config = SloConfig { p90_ms, p99_ms, error_rate_pct, apdex_t };
-            let analysis = analyze(r, &config);
-            if json {
-                let text = serde_json::to_string_pretty(&analysis)
-                    .map_err(|e| format!("serialising analysis to JSON: {e}"))?;
-                println!("{text}");
-            }
-            if let Some(path) = junit {
-                std::fs::write(&path, gate::junit(&analysis, &r.meta.source_name))
-                    .map_err(|e| format!("writing JUnit report {}: {e}", path.display()))?;
-            }
-            if fail_on_breach && !analysis.slo_pass {
-                let failing = analysis.slo.iter().filter(|s| !s.overall_compliant).count();
-                eprintln!(
-                    "SLO breached: {failing} of {} labels outside p90 <= {} ms, p99 <= {} ms, errors <= {}%",
-                    analysis.slo.len(),
-                    p90_ms,
-                    p99_ms,
-                    error_rate_pct
-                );
-                return Ok(Outcome::SloBreached);
-            }
-            Ok(Outcome::Done)
-        }
+        Command::Analyze(args) => args.run(),
         Command::Gen { format, rows, size, out, seed, labels, rps } => {
             let kind = FormatKind::parse(&format).ok_or_else(|| {
                 format!(
-                    "unknown format {format:?}; expected one of jmeter-csv, jmeter-xml, k6-json, k6-csv, locust-requests, locust-stats-history, gatling-log, generic-csv"
+                    "unknown format {format:?}; expected one of jmeter-csv, jmeter-xml, k6-json, k6-csv, locust-requests, locust-stats-history, gatling-log, generic-csv, perfsage-ingest"
                 )
             })?;
             let limit = match (rows, size) {
@@ -329,8 +234,9 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::SloBreached) => ExitCode::from(2),
+        Ok(Outcome::Regressed) => ExitCode::from(3),
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", gate::one_line(&e));
             ExitCode::FAILURE
         }
     }

@@ -1,15 +1,15 @@
-<div id="reports-table"{% if any_active %} hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page }}&per_page={{ per_page }}" hx-trigger="every 3s" hx-target="this" hx-swap="outerHTML"{% endif %}>
+<div id="reports-table"{% if any_active %} hx-get="/reports?{{ filter_qs }}&sort={{ sort }}&order={{ order }}&page={{ page }}&per_page={{ per_page }}" hx-trigger="every 3s" hx-target="this" hx-swap="outerHTML"{% endif %}>
 {% if items %}
 <div class="table-wrap">
 <table class="data-table">
   <thead><tr>
     <th class="col-check"><span class="sr-only">Select</span></th>
     {% for key, label in [("name", "Name"), ("created_at", "Created"), ("rows", "Samples"), ("size", "Size")] %}
-    <th><a class="sort-link" href="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ key }}&order={% if sort == key and order == 'desc' %}asc{% else %}desc{% endif %}"
-           hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ key }}&order={% if sort == key and order == 'desc' %}asc{% else %}desc{% endif %}"
+    <th><a class="sort-link" href="/reports?{{ filter_qs }}&sort={{ key }}&order={% if sort == key and order == 'desc' %}asc{% else %}desc{% endif %}"
+           hx-get="/reports?{{ filter_qs }}&sort={{ key }}&order={% if sort == key and order == 'desc' %}asc{% else %}desc{% endif %}"
            hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">{{ label }}{% if sort == key %} <span aria-hidden="true">{% if order == "asc" %}▲{% else %}▼{% endif %}</span>{% endif %}</a></th>
     {% endfor %}
-    <th>Source</th><th>Status</th><th class="col-actions"></th>
+    <th>Project / scenario</th><th>Release / env</th><th>Source</th><th>Status</th><th class="col-actions"></th>
   </tr></thead>
   <tbody>
   {% for r in items %}
@@ -19,6 +19,8 @@
     <td>{{ r.created_at | datetime_h }}</td>
     <td>{{ r.parsed_row_count | thousands }}{% if r.error_row_count %}<div class="muted small">{{ r.error_row_count | thousands }} skipped</div>{% endif %}</td>
     <td>{{ r.size_bytes | bytes_h }}</td>
+    <td>{% if r.project %}{{ r.project }}{% else %}<span class="muted">–</span>{% endif %}{% if r.scenario %}<div class="muted small">{{ r.scenario }}</div>{% endif %}</td>
+    <td>{% if r.release_version %}<span class="chip">{{ r.release_version }}</span> {% endif %}{% if r.environment %}<span class="chip">{{ r.environment }}</span>{% endif %}{% if not r.release_version and not r.environment %}<span class="muted">–</span>{% endif %}</td>
     <td><span class="chip chip-tool tool-{{ r.tool }}">{{ r.tool }}</span></td>
     <td><span class="badge badge-{{ r.status }}">{{ r.status }}</span></td>
     <td class="col-actions">
@@ -33,16 +35,16 @@
 </div>
 {% if pages > 1 %}
 <nav class="pagination" aria-label="Pages">
-  {% if page > 1 %}<a class="btn btn-outline btn-sm" href="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page - 1 }}"
-     hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page - 1 }}" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">← Prev</a>{% endif %}
+  {% if page > 1 %}<a class="btn btn-outline btn-sm" href="/reports?{{ filter_qs }}&sort={{ sort }}&order={{ order }}&page={{ page - 1 }}"
+     hx-get="/reports?{{ filter_qs }}&sort={{ sort }}&order={{ order }}&page={{ page - 1 }}" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">← Prev</a>{% endif %}
   <span class="muted small">Page {{ page }} of {{ pages }} · {{ total | thousands }} reports</span>
-  {% if page < pages %}<a class="btn btn-outline btn-sm" href="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page + 1 }}"
-     hx-get="/reports?q={{ q | urlencode }}&status={{ status | urlencode }}&sort={{ sort }}&order={{ order }}&page={{ page + 1 }}" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">Next →</a>{% endif %}
+  {% if page < pages %}<a class="btn btn-outline btn-sm" href="/reports?{{ filter_qs }}&sort={{ sort }}&order={{ order }}&page={{ page + 1 }}"
+     hx-get="/reports?{{ filter_qs }}&sort={{ sort }}&order={{ order }}&page={{ page + 1 }}" hx-target="#reports-table" hx-swap="outerHTML" hx-push-url="true">Next →</a>{% endif %}
 </nav>
 {% endif %}
 {% else %}
 <div class="empty-state">
-  {% if q or status %}
+  {% if q or status or project or scenario or environment %}
   <p class="lead">No reports match your filters.</p>
   <p><a href="/reports" class="btn btn-outline">Clear filters</a></p>
   {% else %}

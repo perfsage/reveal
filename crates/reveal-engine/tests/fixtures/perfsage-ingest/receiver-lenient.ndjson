@@ -1,0 +1,5 @@
+﻿{"schema":"perfsage.ingest/0","run":{"schema":"perfsage.run-context/1.0","run_id":"01JFZ8Q4V9T3K7M2N5P6R8S0WY","project":"shop"}}
+{"t":1772359200100.0,"e":120.0,"l":"GET /products","s":true,"b":5120.0,"u":5}
+{"t":1772359200500,"e":843,"l":"POST /cart","s":false,"c":"500","b":-1,"lat":-2}
+{"schema":null,"t":1772359200600,"e":1,"l":"not a request","s":true}
+{"t":1772359201250,"e":98,"l":"GET /products","s":true,"sb":-3,"u":-1,"con":-4}
