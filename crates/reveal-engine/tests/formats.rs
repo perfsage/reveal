@@ -203,6 +203,35 @@ fn perfsage_ingest_files_may_be_gzip_or_zstd_compressed() {
     }
 }
 
+/// `spec-valid.ndjson` passes `perfsage-spec/tools/conform.py ingest`; `receiver-lenient.ndjson`
+/// does not (BOM, integral floats, a `schema: null` line, negative optional values) but a
+/// receiver must still read it.
+#[test]
+fn perfsage_ingest_fixtures_are_read_as_the_schema_requires() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/perfsage-ingest");
+    let read = |name: &str| {
+        reveal_engine::ingest::ingest_path(&dir.join(name), IngestOptions::default(), &|_| {})
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let valid = read("spec-valid.ndjson");
+    assert_eq!((valid.report.totals.rows, valid.report.meta.rejected), (3, 0));
+    assert!(valid.warnings.is_empty(), "{:?}", valid.warnings);
+    assert!(valid.run_context.as_deref().is_some_and(|c| c.contains("\"project\":\"shop\"")));
+
+    let lenient = read("receiver-lenient.ndjson");
+    assert_eq!(lenient.report.meta.format, FormatKind::PerfsageIngest);
+    assert_eq!((lenient.report.totals.rows, lenient.report.meta.rejected), (3, 0), "{:?}", lenient.warnings);
+    assert_eq!(lenient.report.totals.min_ts, 1_772_359_200_100);
+    assert_eq!(lenient.report.totals.n_bytes, 1, "the negative b is dropped, the 5120.0 kept");
+    assert_eq!(lenient.report.totals.n_latency, 0);
+    assert_eq!(lenient.report.totals.n_connect, 0);
+    assert_eq!(
+        lenient.warnings,
+        vec!["5 values dropped: negative value dropped: b is negative: -1".to_string()]
+    );
+    assert!(lenient.run_context.is_some(), "the header after a BOM still carries the Run Context");
+}
+
 #[test]
 fn perfsage_ingest_header_carries_the_run_context() {
     let ctx = reveal_engine::parse::ingest0::header_run_context(PERFSAGE_INGEST.as_bytes()).unwrap();

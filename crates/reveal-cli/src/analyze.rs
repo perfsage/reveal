@@ -228,6 +228,9 @@ impl AnalyzeArgs {
         }
         .map_err(|e| e.to_string())?;
         let ingest_secs = started.elapsed().as_secs_f64();
+        for w in &output.warnings {
+            eprintln!("warning: {w}");
+        }
         let r = &output.report;
         let size = bundle::save(r, &self.out).map_err(|e| e.to_string())?;
         eprintln!(

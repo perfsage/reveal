@@ -7,7 +7,7 @@ use crate::rollup::{Meta, Rollup};
 struct Feed<'a>(&'a mut Rollup);
 impl RowSink for Feed<'_> {
     fn sample(&mut self, s: &SampleRef<'_>) {
-        self.0.add(s);
+        self.0.add(s).expect("sample within the bucket budgets");
     }
     fn reject(&mut self, _r: &str, _raw: &[u8]) {}
 }
@@ -137,7 +137,7 @@ fn unknown_chart_and_label_are_explicit_errors() {
 fn charts_needing_absent_columns_are_unavailable_not_empty() {
     let mut r = Rollup::new(1);
     for i in 0..500 {
-        r.add(&sample(1_700_000_000_000 + i * 20, "a", 100 + i % 50, None));
+        r.add(&sample(1_700_000_000_000 + i * 20, "a", 100 + i % 50, None)).unwrap();
     }
     let rep = r.finish(meta());
     let a = analyze(&rep, &SloConfig::default());
@@ -156,7 +156,7 @@ fn charts_needing_absent_columns_are_unavailable_not_empty() {
 fn apdex_chart_uses_the_configured_threshold() {
     let mut r = Rollup::new(1);
     for i in 0..100 {
-        r.add(&sample(1_700_000_000_000 + i * 10, "a", if i < 50 { 300 } else { 900 }, Some(1)));
+        r.add(&sample(1_700_000_000_000 + i * 10, "a", if i < 50 { 300 } else { 900 }, Some(1))).unwrap();
     }
     let mut rep = r.finish(meta());
     rep.prepare();
@@ -218,8 +218,8 @@ fn heatmap_counts_cover_every_request() {
 #[test]
 fn catalog_lists_every_chart_and_explains_unavailable_ones() {
     let mut rep = Rollup::new(1);
-    rep.add(&sample(1_000, "a", 10, None));
-    rep.add(&sample(2_000, "a", 20, None));
+    rep.add(&sample(1_000, "a", 10, None)).unwrap();
+    rep.add(&sample(2_000, "a", 20, None)).unwrap();
     let mut rep = rep.finish(meta());
     rep.prepare();
     let cat = catalog(&rep);

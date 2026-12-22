@@ -157,4 +157,6 @@ impl<'a> SampleRef<'a> {
 pub trait RowSink {
     fn sample(&mut self, sample: &SampleRef<'_>);
     fn reject(&mut self, reason: &str, raw: &[u8]);
+    /// A value in an accepted row that was dropped; `what` starts with a stable key, then `:`.
+    fn note(&mut self, _what: &str, _raw: &[u8]) {}
 }

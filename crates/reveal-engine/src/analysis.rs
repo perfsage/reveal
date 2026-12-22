@@ -589,7 +589,7 @@ mod tests {
     struct Feed<'a>(&'a mut Rollup);
     impl RowSink for Feed<'_> {
         fn sample(&mut self, s: &SampleRef<'_>) {
-            self.0.add(s);
+            self.0.add(s).expect("sample within the bucket budgets");
         }
         fn reject(&mut self, _r: &str, _raw: &[u8]) {}
     }
@@ -626,7 +626,8 @@ mod tests {
                 connect: None,
                 url: "",
                 weight: 1,
-            });
+            })
+            .unwrap();
         }
         let mut rep = r.finish(meta());
         rep.prepare();

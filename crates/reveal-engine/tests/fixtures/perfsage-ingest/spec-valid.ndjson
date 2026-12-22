@@ -1,0 +1,4 @@
+{"schema":"perfsage.ingest/0","run":{"schema":"perfsage.run-context/1.0","run_id":"01JFZ8Q4V9T3K7M2N5P6R8S0WX","project":"shop","scenario":"peak","environment":{"name":"staging"},"release":{"version":"1.4.0","source":"flag"}}}
+{"t":1772359200100,"e":120,"l":"GET /products","s":true,"c":"200","b":5120,"sb":310,"u":5,"tid":"vu-1","g":"inj-1","lat":80,"con":12}
+{"t":1772359200500,"e":843,"l":"POST /cart","s":false,"c":"500","m":"Internal Server Error","u":5}
+{"t":1772359201250,"e":98,"l":"GET /products","s":true,"b":0,"lat":0,"con":0,"future_field":{"x":1}}

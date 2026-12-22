@@ -33,6 +33,18 @@ pub const TOP_GLOBAL: usize = 20;
 pub const RT_CLASS_EDGES: [i64; 6] = [100, 250, 500, 1000, 2000, 5000];
 const URL_KEEP: usize = 200;
 
+/// A request start too far from the others for the time series to hold.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "request start {ts_ms} ms is too far from the other requests ({first_ms}..{last_ms} ms): \
+     even daily buckets would need more than {MAX_GLOBAL_CELLS}"
+)]
+pub struct SpanError {
+    pub ts_ms: i64,
+    pub first_ms: i64,
+    pub last_ms: i64,
+}
+
 #[inline]
 fn rt_class(elapsed: i64) -> usize {
     RT_CLASS_EDGES.iter().position(|&e| elapsed < e).unwrap_or(RT_CLASS_EDGES.len())
@@ -315,10 +327,41 @@ impl Rollup {
         id
     }
 
-    /// Adds one sample.
-    pub fn add(&mut self, s: &SampleRef<'_>) {
+    /// Coarsens the label series until each can cover `lo_ms..=hi_ms` within the budget.
+    fn fit_labels(&mut self, lo_ms: i64, hi_ms: i64) {
+        let coarsest = (series::LADDER_S.len() - 1) as u8;
+        let before = self.label_width_idx;
+        while self.label_width_idx < coarsest
+            && Series::<LabelCell>::new(self.label_width_idx).span_with(lo_ms, hi_ms)
+                > LABEL_CELL_BUDGET as u64
+        {
+            self.label_width_idx += 1;
+        }
+        if self.label_width_idx != before {
+            for l in &mut self.per_label {
+                l.series.coarsen_to(self.label_width_idx);
+            }
+        }
+    }
+
+    fn span_error(&self, ts_ms: i64) -> SpanError {
+        SpanError { ts_ms, first_ms: self.totals.min_ts, last_ms: self.totals.max_ts }
+    }
+
+    /// Adds one sample. A start so far from the others that even daily buckets would
+    /// exceed [`MAX_GLOBAL_CELLS`] is an error, and the sample is not counted.
+    pub fn add(&mut self, s: &SampleRef<'_>) -> Result<(), SpanError> {
         let el = s.elapsed;
         let failed = s.success == Some(false);
+        let (lo, hi) = if self.totals.rows == 0 {
+            (s.ts_ms, s.ts_ms)
+        } else {
+            (self.totals.min_ts.min(s.ts_ms), self.totals.max_ts.max(s.ts_ms))
+        };
+        if !self.global.fit(s.ts_ms, s.ts_ms, MAX_GLOBAL_CELLS) {
+            return Err(self.span_error(s.ts_ms));
+        }
+        self.fit_labels(lo, hi);
         let li = self.label_id(s.label);
         let bin = bin_of(el);
 
@@ -326,11 +369,11 @@ impl Rollup {
         if t.rows == 0 {
             t.min_ts = s.ts_ms;
             t.max_ts = s.ts_ms;
-            t.max_end_ts = s.ts_ms + el;
+            t.max_end_ts = s.ts_ms.saturating_add(el);
         } else {
             t.min_ts = t.min_ts.min(s.ts_ms);
             t.max_ts = t.max_ts.max(s.ts_ms);
-            t.max_end_ts = t.max_end_ts.max(s.ts_ms + el);
+            t.max_end_ts = t.max_end_ts.max(s.ts_ms.saturating_add(el));
         }
         t.rows += 1;
         t.max_elapsed = t.max_elapsed.max(el);
@@ -465,6 +508,7 @@ impl Rollup {
             self.since_check = 0;
             self.enforce_budgets();
         }
+        Ok(())
     }
 
     /// Coarsens time series that outgrew their cell budgets.
@@ -482,8 +526,25 @@ impl Rollup {
         }
     }
 
-    /// Folds another rollup into this one.
-    pub fn merge(&mut self, mut other: Rollup) {
+    /// Folds another rollup into this one; an error when the two are too far apart in
+    /// time for even daily buckets (see [`Rollup::add`]).
+    pub fn merge(&mut self, mut other: Rollup) -> Result<(), SpanError> {
+        if other.totals.rows > 0 {
+            let (lo, hi) = (other.totals.min_ts, other.totals.max_ts);
+            if !self.global.fit(lo, hi, MAX_GLOBAL_CELLS) {
+                return Err(self.span_error(if self.totals.rows > 0 && lo >= self.totals.min_ts {
+                    hi
+                } else {
+                    lo
+                }));
+            }
+            let (lo, hi) = if self.totals.rows > 0 {
+                (lo.min(self.totals.min_ts), hi.max(self.totals.max_ts))
+            } else {
+                (lo, hi)
+            };
+            self.fit_labels(lo, hi);
+        }
         // Align label series widths first so every label shares one width.
         let target = self.label_width_idx.max(other.label_width_idx);
         self.label_width_idx = target;
@@ -540,6 +601,7 @@ impl Rollup {
         }
         self.totals.merge(&other.totals);
         self.enforce_budgets();
+        Ok(())
     }
 
     /// Freezes the accumulator into a queryable [`Report`].
@@ -685,7 +747,7 @@ mod tests {
     struct Feed<'a>(&'a mut Rollup);
     impl RowSink for Feed<'_> {
         fn sample(&mut self, s: &SampleRef<'_>) {
-            self.0.add(s);
+            self.0.add(s).expect("sample within the bucket budgets");
         }
         fn reject(&mut self, _r: &str, _raw: &[u8]) {}
     }
@@ -739,8 +801,8 @@ mod tests {
         det.parser.parse_block(&body[..cut], &mut Feed(&mut a));
         det.parser.parse_block(&body[cut..cut2], &mut Feed(&mut b));
         det.parser.parse_block(&body[cut2..], &mut Feed(&mut c));
-        a.merge(b);
-        a.merge(c);
+        a.merge(b).unwrap();
+        a.merge(c).unwrap();
         let merged = a.finish(meta());
 
         assert_eq!(merged.totals, single.totals);
@@ -789,12 +851,61 @@ mod tests {
         for i in 0..40_000i64 {
             let mut s = SampleRef::new(1_700_000_000_000 + i * 5_000, 10, "a");
             s.success = Some(true);
-            r.add(&s);
+            r.add(&s).unwrap();
         }
         r.enforce_budgets();
         assert!(r.global.len() <= MAX_GLOBAL_CELLS);
         assert!(r.global.width_idx() > GLOBAL_WIDTH_IDX);
         assert_eq!(r.global.iter().map(|(_, c)| c.n).sum::<u64>(), 40_000);
+    }
+
+    fn at(ts_ms: i64, label: &str) -> SampleRef<'_> {
+        let mut s = SampleRef::new(ts_ms, 10, label);
+        s.success = Some(true);
+        s
+    }
+
+    #[test]
+    fn a_far_off_sample_coarsens_the_series_instead_of_allocating_buckets() {
+        let mut r = Rollup::new(1);
+        r.add(&at(1_700_000_000_000, "a")).unwrap();
+        // 2000-01-01: ~24 years earlier, 150 million 5-second buckets.
+        r.add(&at(946_684_800_000, "a")).unwrap();
+        r.add(&at(946_684_800_000, "b")).unwrap();
+        assert!(r.global.len() <= MAX_GLOBAL_CELLS, "{} global buckets", r.global.len());
+        let label_cells: usize = r.per_label.iter().map(|l| l.series.len()).sum();
+        assert!(label_cells <= LABEL_CELL_BUDGET, "{label_cells} label buckets");
+        let rep = r.finish(meta());
+        assert_eq!(rep.global.iter().map(|(_, c)| c.n).sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn a_sample_beyond_the_coarsest_buckets_is_an_error_not_an_allocation() {
+        let mut r = Rollup::new(1);
+        r.add(&at(1_700_000_000_000, "a")).unwrap();
+        for far in [-200_000_000_000, i64::MIN, i64::MAX, 1_700_000_000_000 + 100 * 365 * 86_400_000] {
+            let e = r.add(&at(far, "a")).unwrap_err();
+            assert_eq!(e.ts_ms, far);
+            assert!(e.to_string().contains(&far.to_string()), "{e}");
+        }
+        assert_eq!(r.totals.rows, 1, "rejected samples are not counted");
+        assert_eq!(r.labels.len(), 1);
+    }
+
+    #[test]
+    fn merging_runs_years_apart_stays_within_the_bucket_budgets() {
+        let (mut a, mut b) = (Rollup::new(1), Rollup::new(2));
+        a.add(&at(946_684_800_000, "a")).unwrap();
+        b.add(&at(1_700_000_000_000, "a")).unwrap();
+        a.merge(b).unwrap();
+        assert!(a.global.len() <= MAX_GLOBAL_CELLS, "{} global buckets", a.global.len());
+        assert!(a.per_label[0].series.len() <= LABEL_CELL_BUDGET);
+        assert_eq!(a.totals.rows, 2);
+
+        let (mut a, mut b) = (Rollup::new(1), Rollup::new(2));
+        a.add(&at(0, "a")).unwrap();
+        b.add(&at(1_700_000_000_000 + 100 * 365 * 86_400_000, "a")).unwrap();
+        assert!(a.merge(b).is_err());
     }
 
     #[test]
